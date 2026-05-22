@@ -1,0 +1,7 @@
+dual_20260519-185631/cam0/frame_00000.jpg	dual_20260519-185631/cam1/frame_00000.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00001.jpg	dual_20260519-185631/cam1/frame_00001.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00002.jpg	dual_20260519-185631/cam1/frame_00002.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00003.jpg	dual_20260519-185631/cam1/frame_00003.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00004.jpg	dual_20260519-185631/cam1/frame_00004.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00005.jpg	dual_20260519-185631/cam1/frame_00005.jpg	S	SKIP
+dual_20260519-185631/cam0/frame_00006.jpg	dual_20260519-185631/cam1/frame_00006.jpg	S	SKIP
