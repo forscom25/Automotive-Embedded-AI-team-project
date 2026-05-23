@@ -1,0 +1,16 @@
+{
+  "_comment": "신호등 HSV 임계값. OpenCV: H 0..179, S/V 0..255. 트랙 LED 발광 색에 맞춰 조정.",
+
+  "red_ranges": [
+    [[75, 0, 122], [128, 255, 255]]
+  ],
+  "_red_comment": "list of [(low_h, low_s, low_v), (high_h, high_s, high_v)]. 빨강이 H wrap-around 라 여러 범위 가능. 현재 로버 카메라는 빨간 LED 가 H≈113~129 (파랑 영역) 으로 들어옴.",
+
+  "green_range": [[40, 60, 60], [90, 255, 255]],
+
+  "min_pixel_ratio": 0.02,
+  "_min_pixel_comment": "박스 안에서 색 픽셀이 차지해야 하는 최소 비율. 이하면 unknown.",
+
+  "dominance_ratio": 1.5,
+  "_dom_comment": "한쪽이 다른쪽보다 이 배 이상 많으면 그 색으로 결정. 애매하면 unknown."
+}

@@ -1,57 +1,122 @@
 """
 주행 상태머신.
 
-카메라 프레임 → (YOLO + HSV) → Sign 검출 → state 전이.
+Perception (인지 결과 packaging) → DriveState 전이.
 
-이 파일은 perception + state 판단 전용. 휠 명령/serial 송신/도로 추종 같은
-제어 로직은 호출자 (drive_road_following_dual.py,
-autodrive_road_following_dual_web.py, test_state_kbd.py 등) 가 담당.
+이 파일은 상태 판단 (planning) 전용:
+  - 인지(YOLO + HSV + sticky + size 게이팅)는 perception.sign_detector
+  - 휠 명령/serial 송신/도로 추종은 호출자 (autodrive_*, test_state_kbd 등)
 
-Task 매핑 (Track_Announcement.pdf):
+Sign enum 은 perception.sign_detector 에서 정의됨. 본 모듈에서 re-export.
+
+Task 매핑:
   Task1  회전교차로 좌/우    -> Sign.TURN_LEFT / TURN_RIGHT
   Task2  표지판 정지/보행자   -> Sign.STOP / PEDESTRIAN
   Task3  신호등              -> Sign.TRAFFIC_RED / TRAFFIC_GREEN
-                                (YOLO 'traffic' 단일 클래스 + HSV 후처리)
-  Task4  회전교차로 회피      -> Sign.NPC_VEHICLE
+  Task4  회전교차로 NPC      -> npc_area_ratio (Sign 아님, 별도 채널).
+                                turn_right 진입 시에만 yield (turn_left 무시).
 
-YOLO 클래스 (best.pt): car, pedestrian, stop, traffic, turn_left, turn_right
+회전교차로 시퀀스 (좌/우 공통 ENTRY — 안전상 진입 직전 무조건 정지):
+  우회전:  S → ROUNDABOUT_ENTRY(NPC peak 추적, 최소 1.5s) → ROUNDABOUT_RIGHT(R) → S
+  좌회전:  S → ROUNDABOUT_ENTRY(NPC 무시, 1.5s 정지)      → ROUNDABOUT_LEFT(L)  → S
+
+NPC peak detection (우회전 ENTRY 안에서만):
+  ROUNDABOUT_ENTRY 중 NPC area_ratio 시계열 추적.
+  - max 보다 일정 비율 이하로 줄어듦 (K프레임 연속) → NPC 멀어짐 → release
+  - NPC 가 K프레임 연속 미검출 → 시야 밖 → release
+  - safety timeout (ENTRY_MAX_WAIT_S) → 강제 release
+  - 단 MIN_ENTRY_OBSERVE_S 이전엔 무조건 정지 (관측 시간 확보)
 """
 
 from __future__ import annotations
 
+import json
+import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
-from typing import List, Optional, Tuple
+from typing import Dict, Optional, Tuple
+
+from .sign_detector import Sign  # re-export
+
+__all__ = [
+    "Sign",
+    "DriveState",
+    "Perception",
+    "DriveStateMachine",
+    "state_to_intent_speed",
+    "load_config",
+]
 
 
 # ============================================================
-# 1. enum
+# 0. Config loader
 # ============================================================
 
-class Sign(Enum):
-    NONE = auto()
-    TURN_LEFT = auto()
-    TURN_RIGHT = auto()
-    STOP = auto()
-    PEDESTRIAN = auto()
-    TRAFFIC_RED = auto()
-    TRAFFIC_GREEN = auto()
-    NPC_VEHICLE = auto()
+_DEFAULTS: Dict[str, float] = {
+    "stop_duration_s": 3.0,
+    "roundabout_right_t": 4.0,
+    "roundabout_left_enter_t": 2.5,
+    "roundabout_left_loop_t": 6.0,
+    "roundabout_left_exit_t": 2.5,
+    "min_entry_observe_s": 1.5,
+    "entry_max_wait_s": 5.0,
+    "ped_clear_ticks": 15,
+    "stop_cooldown_s": 5.0,
+    "roundabout_cooldown_s": 2.0,
+    "npc_drop_ratio": 0.7,
+    "npc_drop_frames": 5,
+    "npc_lost_frames": 5,
+}
 
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "configs", "drive_state_machine.json"
+)
+
+
+def load_config(json_path: Optional[str] = None) -> Dict[str, float]:
+    """configs/drive_state_machine.json 로드 → _DEFAULTS 와 merge.
+
+    파일 없거나 파싱 실패 시 _DEFAULTS 복사본 리턴.
+    '_' 시작 키는 메타 (코멘트) 로 보고 무시.
+    """
+    path = json_path or DEFAULT_CONFIG_PATH
+    cfg = dict(_DEFAULTS)
+    if not os.path.exists(path):
+        return cfg
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[drive_state_machine] config JSON 로드 실패 ({path}): {e}")
+        return cfg
+    for k, v in raw.items():
+        if k.startswith("_") or k not in _DEFAULTS:
+            continue
+        if isinstance(v, (int, float)):
+            cfg[k] = v
+    return cfg
+
+
+# ============================================================
+# 1. DriveState enum
+# ============================================================
 
 class DriveState(Enum):
-    LANE_FOLLOWING = auto()       # 기본 도로 추종
-    SLOW_FOLLOWING = auto()       # 보행자 서행
-    STOP_WAIT = auto()            # STOP 표지판: 시간 만료 후 출발
-    RED_WAIT = auto()             # 적색 신호: 녹색 봐야만 출발 (timeout 없음)
-    ROUNDABOUT_RIGHT = auto()     # 회전교차로 우측 즉시 출구
-    ROUNDABOUT_LEFT = auto()      # 회전교차로 반시계 ~270°
-    AVOID_NPC = auto()            # NPC 회피 (정지 대기)
+    LANE_FOLLOWING = auto()              # 기본 도로 추종 (intent=S)
+    SLOW_FOLLOWING = auto()              # 보행자 서행 (intent=S, speed*0.7)
+    STOP_WAIT = auto()                   # STOP 표지판: 시간 만료 후 출발
+    RED_WAIT = auto()                    # 적색 신호: GREEN 봐야만 출발 (timeout 없음)
+    ROUNDABOUT_ENTRY = auto()            # 우회전 진입 yield (NPC peak detection)
+    ROUNDABOUT_RIGHT = auto()            # 우회전 — 3시 방향 진입+탈출 (R)
+    # 좌회전 회전교차로: 반시계 — R(진입) → L(빙글 ~270°) → R(탈출)
+    ROUNDABOUT_LEFT_ENTER = auto()       # 진입 phase (R)
+    ROUNDABOUT_LEFT_LOOP = auto()        # 반시계 호 phase (L)
+    ROUNDABOUT_LEFT_EXIT = auto()        # 탈출 phase (R)
 
 
 # ============================================================
-# 2. 인지 결과
+# 2. Perception — 인지 결과 packaging (FSM 입력)
 # ============================================================
 
 @dataclass
@@ -64,164 +129,63 @@ class Perception:
     image_height: int = 360
     detected_sign: Sign = Sign.NONE
     sign_confidence: float = 0.0
+    sign_area_ratio: float = 0.0
+    sign_bbox: Optional[Tuple[float, float, float, float]] = None
+    # NPC — turn_right 진입 yield 용. area_ratio = 박스면적 / 프레임면적.
+    npc_bbox: Optional[Tuple[float, float, float, float]] = None
+    npc_area_ratio: float = 0.0
 
 
 # ============================================================
-# 3. Sign Detector (YOLO + HSV + sticky 필터)
-# ============================================================
-
-# YOLO best.pt 클래스 이름 → Sign 매핑.
-# 'traffic' 은 위치만 검출하고 HSV 후처리로 RED/GREEN 분리.
-_YOLO_NAME_TO_SIGN = {
-    "turn_left":  Sign.TURN_LEFT,
-    "turn_right": Sign.TURN_RIGHT,
-    "stop":       Sign.STOP,
-    "pedestrian": Sign.PEDESTRIAN,
-    "car":        Sign.NPC_VEHICLE,
-    # "traffic" 은 SignDetector 내부에서 별도 분기
-}
-
-
-@dataclass
-class Detection:
-    """1프레임 detection 결과 (시각화/디버깅용)."""
-    sign: Sign
-    conf: float
-    bbox: Tuple[float, float, float, float]   # x1, y1, x2, y2
-    raw_class: str
-    traffic_color: Optional[str] = None        # "red"|"green"|"unknown"|None
-
-
-class SignDetector:
-    """카메라 프레임 → (Sign, conf). YOLO + HSV + sticky 필터.
-
-    sticky: 같은 sign 이 N 프레임 연속 잡혀야 confirmed (false positive 방어).
-            특히 ROUNDABOUT / AVOID_NPC 처럼 비가역 동작 trigger 보호.
-
-    사용:
-        det = SignDetector("project/best.pt", conf=0.4, sticky_frames=2)
-        sign, conf = det.detect(cam0_bgr, cam1_bgr)
-        # 시각화/디버깅:
-        for d in det.last_detections:
-            ...
-
-    weights=None 으로 생성하면 stub 모드 (항상 Sign.NONE) — 기존 호출자
-    호환용. YOLO 가중치 경로 넘기면 실제 검출 활성화.
-    """
-
-    def __init__(self,
-                 weights: Optional[str] = None,
-                 conf: float = 0.4,
-                 iou: float = 0.35,
-                 imgsz: int = 640,
-                 sticky_frames: int = 2,
-                 min_area: float = 200.0):
-        self.conf = conf
-        self.iou = iou
-        self.imgsz = imgsz
-        self.sticky_frames = max(1, sticky_frames)
-        self.min_area = min_area
-        self._sticky_sign = Sign.NONE
-        self._sticky_count = 0
-        self.last_detections: List[Detection] = []
-        self._model = None
-        self._names = None
-        if weights is not None:
-            from ultralytics import YOLO
-            self._model = YOLO(weights)
-            self._names = self._model.names
-
-    @property
-    def class_names(self):
-        return self._names
-
-    def _raw_detect(self, bgr) -> List[Detection]:
-        """1프레임 YOLO + HSV. sticky 필터 적용 전."""
-        if self._model is None or bgr is None:
-            return []
-        results = self._model.predict(
-            bgr, imgsz=self.imgsz, conf=self.conf, iou=self.iou,
-            verbose=False,
-        )
-        boxes = results[0].boxes
-        out: List[Detection] = []
-        if boxes is None or len(boxes) == 0:
-            return out
-        xyxy = boxes.xyxy.cpu().numpy()
-        confs = boxes.conf.cpu().numpy()
-        clss = boxes.cls.cpu().numpy().astype(int)
-        for (x1, y1, x2, y2), c, k in zip(xyxy, confs, clss):
-            area = (x2 - x1) * (y2 - y1)
-            if area < self.min_area:
-                continue
-            name = self._names.get(int(k), str(k))
-            traffic_color = None
-            if name == "traffic":
-                from perception.traffic_light_hsv import classify_bbox
-                tc = classify_bbox(bgr, (x1, y1, x2, y2))
-                traffic_color = tc.color
-                if tc.is_red:
-                    sign = Sign.TRAFFIC_RED
-                elif tc.is_green:
-                    sign = Sign.TRAFFIC_GREEN
-                else:
-                    sign = Sign.NONE   # color unknown → 확실하지 않으면 무시
-            else:
-                sign = _YOLO_NAME_TO_SIGN.get(name, Sign.NONE)
-            out.append(Detection(
-                sign=sign,
-                conf=float(c),
-                bbox=(float(x1), float(y1), float(x2), float(y2)),
-                raw_class=name,
-                traffic_color=traffic_color,
-            ))
-        return out
-
-    def detect(self, cam0_bgr, cam1_bgr=None) -> Tuple[Sign, float]:
-        """프레임 → (Sign, conf). sticky 필터 적용 결과."""
-        detections = self._raw_detect(cam0_bgr)
-        self.last_detections = detections
-
-        # 최고 conf 의 의미있는 sign 선택
-        top_sign = Sign.NONE
-        top_conf = 0.0
-        for d in detections:
-            if d.sign == Sign.NONE:
-                continue
-            if d.conf > top_conf:
-                top_sign = d.sign
-                top_conf = d.conf
-
-        # sticky 필터 — 같은 sign 이 N 프레임 연속
-        if top_sign == self._sticky_sign:
-            self._sticky_count += 1
-        else:
-            self._sticky_sign = top_sign
-            self._sticky_count = 1
-
-        if self._sticky_count >= self.sticky_frames and top_sign != Sign.NONE:
-            return top_sign, top_conf
-        return Sign.NONE, 0.0
-
-
-# ============================================================
-# 4. 상태머신 — 상태 판단 전용
+# 3. 상태머신
 # ============================================================
 
 class DriveStateMachine:
-    """Sign + 시간 → DriveState 전이. 실제 제어는 호출자가."""
+    """Perception → DriveState 전이. 제어는 호출자가 처리.
 
-    # 시간 상수 (트랙에서 측정 후 튜닝)
-    STOP_DURATION_S = 2.0          # STOP 표지판 정지 시간
-    SLOW_DURATION_S = 4.0          # 보행자 서행 유지
-    ROUNDABOUT_RIGHT_T = 1.8       # 우측 출구까지 open-loop 시간
-    ROUNDABOUT_LEFT_T = 5.5        # 반시계 270° open-loop 시간
-    AVOID_WAIT_T = 3.0             # NPC 지나갈 대기
+    튜닝 파라미터는 configs/drive_state_machine.json 에서 로드.
+    개별 override 는 __init__ 의 `config` 인자 (dict) 로.
+    """
 
-    def __init__(self, log: bool = True):
+    def __init__(self,
+                 log: bool = True,
+                 config: Optional[Dict[str, float]] = None,
+                 config_path: Optional[str] = None):
+        cfg = load_config(config_path)
+        if config:
+            cfg.update(config)
+
+        # ---- 시간 상수 ----
+        self.STOP_DURATION_S = float(cfg["stop_duration_s"])
+        self.ROUNDABOUT_RIGHT_T = float(cfg["roundabout_right_t"])
+        self.ROUNDABOUT_LEFT_ENTER_T = float(cfg["roundabout_left_enter_t"])
+        self.ROUNDABOUT_LEFT_LOOP_T = float(cfg["roundabout_left_loop_t"])
+        self.ROUNDABOUT_LEFT_EXIT_T = float(cfg["roundabout_left_exit_t"])
+        self.MIN_ENTRY_OBSERVE_S = float(cfg["min_entry_observe_s"])
+        self.ENTRY_MAX_WAIT_S = float(cfg["entry_max_wait_s"])
+        # ---- 보행자 서행 ----
+        self.PED_CLEAR_TICKS = int(cfg["ped_clear_ticks"])
+        # ---- Cooldown ----
+        self.STOP_COOLDOWN_S = float(cfg["stop_cooldown_s"])
+        self.ROUNDABOUT_COOLDOWN_S = float(cfg["roundabout_cooldown_s"])
+        # ---- NPC peak detection ----
+        self.NPC_DROP_RATIO = float(cfg["npc_drop_ratio"])
+        self.NPC_DROP_FRAMES = int(cfg["npc_drop_frames"])
+        self.NPC_LOST_FRAMES = int(cfg["npc_lost_frames"])
+
         self.state = DriveState.LANE_FOLLOWING
         self.state_entered_t = time.monotonic()
         self.log = log
+        # 보행자 서행 — 표지판 미감지 누적 카운터
+        self._no_ped_ticks = 0
+        # 회전교차로 진입 시 lock 된 출구 방향 (Sign.TURN_LEFT / TURN_RIGHT)
+        self._exit_dir: Optional[Sign] = None
+        # 이벤트별 cooldown until time (monotonic)
+        self._cooldown: dict = {}
+        # NPC peak tracking (ROUNDABOUT_ENTRY 안에서 사용)
+        self._npc_max_area: float = 0.0
+        self._npc_drop_count: int = 0
+        self._npc_lost_count: int = 0
 
     def _enter(self, new_state: DriveState):
         if new_state == self.state:
@@ -230,60 +194,142 @@ class DriveStateMachine:
             print(f"[FSM] {self.state.name} -> {new_state.name}")
         self.state = new_state
         self.state_entered_t = time.monotonic()
+        # ROUNDABOUT_ENTRY 진입 시 NPC tracking 리셋
+        if new_state == DriveState.ROUNDABOUT_ENTRY:
+            self._npc_max_area = 0.0
+            self._npc_drop_count = 0
+            self._npc_lost_count = 0
 
     @property
     def elapsed(self) -> float:
         return time.monotonic() - self.state_entered_t
 
+    def _in_cooldown(self, sign: Sign) -> bool:
+        return time.monotonic() < self._cooldown.get(sign, 0.0)
+
+    def _set_cooldown(self, sign: Sign, duration: float):
+        self._cooldown[sign] = time.monotonic() + duration
+
+    def _update_npc_peak(self, npc_area: float):
+        """NPC area_ratio 시계열 갱신 (ROUNDABOUT_ENTRY 안)."""
+        if npc_area > 0.0:
+            if npc_area > self._npc_max_area:
+                self._npc_max_area = npc_area
+            self._npc_lost_count = 0
+            # max 의 일정 비율 이하로 떨어지면 drop_count 증가
+            if (self._npc_max_area > 0.0 and
+                npc_area < self._npc_max_area * self.NPC_DROP_RATIO):
+                self._npc_drop_count += 1
+            else:
+                self._npc_drop_count = 0
+        else:
+            # NPC 미검출 — lost_count 증가, drop_count 리셋 (값을 모름)
+            self._npc_lost_count += 1
+            self._npc_drop_count = 0
+
+    def _npc_should_release(self) -> bool:
+        """NPC peak 후 멀어지거나 시야 밖이면 release True."""
+        if self._npc_lost_count >= self.NPC_LOST_FRAMES:
+            return True
+        if self._npc_drop_count >= self.NPC_DROP_FRAMES:
+            return True
+        return False
+
     def _maybe_transition(self, p: Perception):
         sign = p.detected_sign
         st = self.state
 
-        # 도로 추종 / 서행 중 — sign 으로 분기 가능
-        if st in (DriveState.LANE_FOLLOWING, DriveState.SLOW_FOLLOWING):
-            if sign == Sign.STOP:
+        # ---- LANE_FOLLOWING: 모든 표지판 진입점 ----
+        if st == DriveState.LANE_FOLLOWING:
+            if sign == Sign.STOP and not self._in_cooldown(Sign.STOP):
                 self._enter(DriveState.STOP_WAIT)
             elif sign == Sign.TRAFFIC_RED:
                 self._enter(DriveState.RED_WAIT)
             elif sign == Sign.PEDESTRIAN:
+                self._no_ped_ticks = 0
                 self._enter(DriveState.SLOW_FOLLOWING)
-            elif sign == Sign.TURN_RIGHT:
-                self._enter(DriveState.ROUNDABOUT_RIGHT)
-            elif sign == Sign.TURN_LEFT:
-                self._enter(DriveState.ROUNDABOUT_LEFT)
-            elif sign == Sign.NPC_VEHICLE:
-                self._enter(DriveState.AVOID_NPC)
-            elif (st == DriveState.SLOW_FOLLOWING
-                  and self.elapsed >= self.SLOW_DURATION_S):
-                self._enter(DriveState.LANE_FOLLOWING)
+            elif sign in (Sign.TURN_LEFT, Sign.TURN_RIGHT) \
+                    and not self._in_cooldown(sign):
+                # 좌/우 둘 다 ENTRY 거침 (진입 직전 최소 정지 — 안전 최우선).
+                # 우회전: ENTRY 안에서 NPC peak detection.
+                # 좌회전: NPC 무시, MIN_ENTRY_OBSERVE_S 만 정지 후 LEFT_ENTER.
+                self._exit_dir = sign
+                self._enter(DriveState.ROUNDABOUT_ENTRY)
             return
 
-        # STOP 표지판: 시간 만료로 출발 (sign 변화 무시)
+        # ---- SLOW_FOLLOWING: 보행자 표지판 사라질 때까지 ----
+        if st == DriveState.SLOW_FOLLOWING:
+            if sign == Sign.STOP and not self._in_cooldown(Sign.STOP):
+                self._enter(DriveState.STOP_WAIT)
+                return
+            if sign == Sign.TRAFFIC_RED:
+                self._enter(DriveState.RED_WAIT)
+                return
+            if sign == Sign.PEDESTRIAN:
+                self._no_ped_ticks = 0
+            else:
+                self._no_ped_ticks += 1
+                if self._no_ped_ticks >= self.PED_CLEAR_TICKS:
+                    self._enter(DriveState.LANE_FOLLOWING)
+            return
+
+        # ---- STOP_WAIT: 3초 정지 후 cruise + cooldown ----
         if st == DriveState.STOP_WAIT:
             if self.elapsed >= self.STOP_DURATION_S:
+                self._set_cooldown(Sign.STOP, self.STOP_COOLDOWN_S)
                 self._enter(DriveState.LANE_FOLLOWING)
             return
 
-        # 적색 신호: 녹색 봐야만 출발. timeout 없음 — RED 가 잠깐 끊겨도 안전.
+        # ---- RED_WAIT: GREEN 봐야만 출발 ----
         if st == DriveState.RED_WAIT:
             if sign == Sign.TRAFFIC_GREEN:
                 self._enter(DriveState.LANE_FOLLOWING)
             return
 
-        # 회전교차로 open-loop 시간 종료
+        # ---- ROUNDABOUT_ENTRY: 진입 직전 정지 (좌/우 공통, exit_dir 따라 분기) ----
+        if st == DriveState.ROUNDABOUT_ENTRY:
+            # 좌회전: NPC 무시, 최소 관측 시간만 채우고 LEFT_ENTER 로 진행.
+            if self._exit_dir == Sign.TURN_LEFT:
+                if self.elapsed >= self.MIN_ENTRY_OBSERVE_S:
+                    self._enter(DriveState.ROUNDABOUT_LEFT_ENTER)
+                return
+            # 우회전: NPC peak 추적 + 최소 관측 시간 보장 + timeout 안전망.
+            self._update_npc_peak(p.npc_area_ratio)
+            if self.elapsed < self.MIN_ENTRY_OBSERVE_S:
+                return
+            should_release = (
+                self._npc_should_release()
+                or self.elapsed >= self.ENTRY_MAX_WAIT_S
+            )
+            if should_release:
+                self._enter(DriveState.ROUNDABOUT_RIGHT)
+            return
+
+        # ---- ROUNDABOUT_RIGHT/LEFT: open-loop 시간 후 cruise + cooldown ----
         if st == DriveState.ROUNDABOUT_RIGHT:
             if self.elapsed >= self.ROUNDABOUT_RIGHT_T:
+                self._set_cooldown(Sign.TURN_RIGHT, self.ROUNDABOUT_COOLDOWN_S)
+                self._set_cooldown(Sign.TURN_LEFT, self.ROUNDABOUT_COOLDOWN_S)
+                self._exit_dir = None
                 self._enter(DriveState.LANE_FOLLOWING)
             return
 
-        if st == DriveState.ROUNDABOUT_LEFT:
-            if self.elapsed >= self.ROUNDABOUT_LEFT_T:
-                self._enter(DriveState.LANE_FOLLOWING)
+        # ---- 좌회전 3 phase: ENTER(R) → LOOP(L) → EXIT(R) → LANE ----
+        if st == DriveState.ROUNDABOUT_LEFT_ENTER:
+            if self.elapsed >= self.ROUNDABOUT_LEFT_ENTER_T:
+                self._enter(DriveState.ROUNDABOUT_LEFT_LOOP)
             return
 
-        # NPC 회피: 일정 시간 대기
-        if st == DriveState.AVOID_NPC:
-            if self.elapsed >= self.AVOID_WAIT_T:
+        if st == DriveState.ROUNDABOUT_LEFT_LOOP:
+            if self.elapsed >= self.ROUNDABOUT_LEFT_LOOP_T:
+                self._enter(DriveState.ROUNDABOUT_LEFT_EXIT)
+            return
+
+        if st == DriveState.ROUNDABOUT_LEFT_EXIT:
+            if self.elapsed >= self.ROUNDABOUT_LEFT_EXIT_T:
+                self._set_cooldown(Sign.TURN_RIGHT, self.ROUNDABOUT_COOLDOWN_S)
+                self._set_cooldown(Sign.TURN_LEFT, self.ROUNDABOUT_COOLDOWN_S)
+                self._exit_dir = None
                 self._enter(DriveState.LANE_FOLLOWING)
             return
 
@@ -294,29 +340,27 @@ class DriveStateMachine:
 
 
 # ============================================================
-# 5. State → (CNN intent, speed_factor) — 호출자 편의 매핑
+# 4. State → (CNN intent, speed_factor) — 호출자 편의 매핑
 # ============================================================
 
 def state_to_intent_speed(state: DriveState) -> Tuple[str, float]:
-    """DriveState → (intent ∈ {L,S,R}, speed_factor ∈ [0,1]).
-
-    intent: CNN path 모델 분기 입력.
-    speed_factor: CRUISE_SPEED 에 곱할 배율. 0=정지, 1=cruise, 0.5=서행.
-
-    실제 휠 명령/serial 송신은 호출자가 이 값을 받아 처리.
-    """
+    """DriveState → (intent ∈ {L,S,R}, speed_factor ∈ [0,1])."""
     if state == DriveState.LANE_FOLLOWING:
         return ("S", 1.0)
     if state == DriveState.SLOW_FOLLOWING:
-        return ("S", 0.5)
+        return ("S", 0.7)
     if state == DriveState.STOP_WAIT:
         return ("S", 0.0)
     if state == DriveState.RED_WAIT:
         return ("S", 0.0)
+    if state == DriveState.ROUNDABOUT_ENTRY:
+        return ("S", 0.0)
     if state == DriveState.ROUNDABOUT_RIGHT:
         return ("R", 1.0)
-    if state == DriveState.ROUNDABOUT_LEFT:
+    if state == DriveState.ROUNDABOUT_LEFT_ENTER:
+        return ("R", 1.0)
+    if state == DriveState.ROUNDABOUT_LEFT_LOOP:
         return ("L", 1.0)
-    if state == DriveState.AVOID_NPC:
-        return ("S", 0.0)
+    if state == DriveState.ROUNDABOUT_LEFT_EXIT:
+        return ("R", 1.0)
     return ("S", 1.0)

@@ -10,7 +10,8 @@ Intent 결정 우선순위:
   2. FSM 이 LANE_FOLLOWING → 브라우저 수동 intent 버튼 (L/S/R)
 
 Speed 결정:
-  CRUISE_SPEED × FSM 의 speed_factor (STOP_WAIT, AVOID_NPC → 0, SLOW → 0.5)
+  CRUISE_SPEED × FSM 의 speed_factor
+  (STOP_WAIT, RED_WAIT, ROUNDABOUT_ENTRY → 0, SLOW_FOLLOWING → 0.5)
 
 SignDetector 는 현재 stub (YOLO 학습 후 교체). 테스트용으로 브라우저에
 sign injection 버튼이 있어서 가짜 Sign 이벤트로 FSM 분기 시험 가능.
@@ -46,9 +47,10 @@ import serial
 from jetcam.csi_camera import CSICamera
 
 from perception.drive_state_machine import (
-    DriveState, DriveStateMachine, Sign, SignDetector,
+    DriveState, DriveStateMachine,
     Perception, state_to_intent_speed,
 )
+from perception.sign_detector import Sign, SignDetector
 from control.steer_math import (
     clip, compute_LR, predictions_to_steer, WheelConfig, SteerConfig,
 )
@@ -59,7 +61,11 @@ from control.steer_math import (
 # 모델 (path-following: 5점 + intent 입력)
 # - road_following_path_resnet18_model.pth : 5/21 Jetson 학습 (val 0.0079, sens 0.33)
 # - rover_model_trained_0521.pth           : 5/21 Colab 학습, 수정 annotation (val 0.0272, sens 0.19)
-MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "rover_model_trained_0521.pth")
+# - rover_model_trained_0522_oversampleL2.pth : 5/22 Colab, flip OFF + L×2 oversample (val 0.0220, sens 0.24)
+# - rover_model_trained_0522_jetson_28ep.pth  : 5/22 Jetson, flip OFF + L×2 + 회전교차로 데이터 (val 0.0070, sens 0.35)
+# - rover_model_trained_0522_jetson_40ep.pth  : 5/22 Jetson resume 29~40, best@38 (val 0.0045, sens 0.368)
+# - rover_model_trained_0522_ver3.pth         : 5/23 120 epoch full train (val 0.0047, err_px 17.4, sens 0.397) ★ best
+MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "rover_model_trained_0522_ver3.pth")
 
 # look-ahead 가이드 인덱스 — 5점 중 어느 점을 steer 산출에 사용할지.
 # 0=y180 (가장 멀리), 1=y210, 2=y240 (중간), 3=y270, 4=y300 (가장 가까이).
@@ -70,6 +76,11 @@ LOOKAHEAD_IDX = 4
 
 # Intent 초기값 (브라우저에서 토글로 변경 가능). "L"/"S"/"R"
 DEFAULT_INTENT = "S"
+
+# YOLO 표지판/차량 검출 (state machine 트리거용)
+# 가중치 경로만 여기 두고, conf/iou/imgsz/sticky_frames/abs_min_area_px/area_ratio 는
+# perception/configs/sign_detector.json 에서 SignDetector 가 자체 로드.
+YOLO_WEIGHTS = os.path.join(PROJECT_DIR, "weights", "best.engine")  # TensorRT 최적화본
 
 # 캡처 / 스트리밍
 CAPTURE_WIDTH = 1280
@@ -258,7 +269,8 @@ class State:
     def inject_sign(self, sign_name):
         """브라우저 sign 버튼 → 다음 FSM tick 이 한 번 소비.
         sign_name: 'STOP', 'TURN_LEFT', 'TURN_RIGHT', 'PEDESTRIAN',
-                   'TRAFFIC_RED', 'TRAFFIC_GREEN', 'NPC_VEHICLE'"""
+                   'TRAFFIC_RED', 'TRAFFIC_GREEN'
+        (NPC 는 인지 채널 전용. 인젝션 불가)"""
         try:
             s = Sign[sign_name]
         except KeyError:
@@ -433,6 +445,43 @@ def draw_steer_bar(frame, steer, w, h):
     cv2.rectangle(frame, (cx, y), (end_x, y + 6), (0, 200, 255), -1)
 
 
+# YOLO 클래스별 박스 색상 (BGR). traffic 은 HSV 결과에 따라 동적 처리.
+_YOLO_COLOR = {
+    "car":         (255, 128,   0),   # 진한 파랑
+    "pedestrian":  (  0, 255, 255),   # 노랑
+    "stop":        (  0,   0, 255),   # 빨강
+    "traffic":     (200, 200, 200),   # 회색 (color unknown 기본)
+    "turn_left":   (255, 200,   0),   # 청록
+    "turn_right":  (255,   0, 255),   # 자홍
+}
+
+
+def draw_detections(frame, detections):
+    """YOLO 검출 결과 시각화. detections: List[Detection]."""
+    if not detections:
+        return
+    for d in detections:
+        x1, y1, x2, y2 = [int(v) for v in d.bbox]
+        cls = d.raw_class
+        color = _YOLO_COLOR.get(cls, (180, 180, 180))
+        # 신호등은 HSV 분류 결과로 색상 override
+        if cls == "traffic" and d.traffic_color:
+            if d.traffic_color == "red":
+                color = (0, 0, 255)
+            elif d.traffic_color == "green":
+                color = (0, 220, 0)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        # 라벨 텍스트 — 클래스 + conf + (traffic 이면 색상)
+        label = f"{cls} {d.conf:.2f}"
+        if cls == "traffic" and d.traffic_color and d.traffic_color != "unknown":
+            label += f" ({d.traffic_color})"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        ty = max(th + 3, y1 - 3)
+        cv2.rectangle(frame, (x1, ty - th - 3), (x1 + tw + 4, ty + 2), color, -1)
+        cv2.putText(frame, label, (x1 + 2, ty - 1),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+
 class InferenceWorker(threading.Thread):
     """카메라 raw → FSM tick → 모델 forward → pred / steer / overlay JPEG 갱신."""
 
@@ -481,11 +530,23 @@ class InferenceWorker(threading.Thread):
                 # ---- FSM tick (sign detection + 상태 전이) ----
                 pending = self.state.consume_pending_sign()
                 if pending != Sign.NONE:
+                    # 브라우저 수동 주입 시엔 NPC 채널 비움
                     sign = pending
+                    sign_area = 0.0
+                    npc_area = 0.0
+                    npc_bbox = None
                 else:
                     sign, _ = self.sign_detector.detect(f0, f1)
-                self.fsm.tick(Perception(detected_sign=sign,
-                                         image_width=OUT_W, image_height=OUT_H))
+                    sign_area = self.sign_detector.last_sign_area_ratio
+                    npc_area = self.sign_detector.last_npc_area_ratio
+                    npc_bbox = self.sign_detector.last_npc_bbox
+                self.fsm.tick(Perception(
+                    detected_sign=sign,
+                    sign_area_ratio=sign_area,
+                    npc_area_ratio=npc_area,
+                    npc_bbox=npc_bbox,
+                    image_width=OUT_W, image_height=OUT_H,
+                ))
                 fsm_state = self.fsm.state
                 fsm_intent, speed_factor = state_to_intent_speed(fsm_state)
                 self.state.set_fsm_result(fsm_state.name, fsm_intent, speed_factor)
@@ -528,6 +589,7 @@ class InferenceWorker(threading.Thread):
                 tag = "AUTO" if autodrive_on else ("E-STOP" if estop else "IDLE")
                 tag_color = ((0, 0, 255) if estop else
                              (0, 255, 0) if autodrive_on else (200, 200, 200))
+                yolo_dets = list(self.sign_detector.last_detections)
                 for dev, frame, pts in (
                     (0, f0, pts0),
                     (1, f1, pts1),
@@ -535,6 +597,9 @@ class InferenceWorker(threading.Thread):
                     f = frame.copy()
                     if TRAIL_LENGTH > 0:
                         draw_trail(f, self.state.trail_snapshot(dev))
+                    # YOLO 검출은 cam0 에만 동작하므로 cam0 frame 에만 그리기
+                    if dev == 0:
+                        draw_detections(f, yolo_dets)
                     draw_path(f, pts, color=(0, 255, 0))
                     # LOOKAHEAD 점 강조
                     la = pts[LOOKAHEAD_IDX]
@@ -544,9 +609,10 @@ class InferenceWorker(threading.Thread):
                     label = "cam0 (right)" if dev == 0 else "cam1 (left)"
                     cv2.putText(f, label, (10, 28),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+                    yolo_str = f" yolo={len(yolo_dets)}" if dev == 0 else ""
                     cv2.putText(
-                        f, f"[path] intent={intent_str} inf={infer_ms:5.1f}ms "
-                        f"steer={steer:+.2f}  {tag}",
+                        f, f"[path] intent={intent_str} inf={infer_ms:5.1f}ms"
+                        f"{yolo_str} steer={steer:+.2f}  {tag}",
                         (10, OUT_H - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, tag_color, 1,
                     )
@@ -662,7 +728,6 @@ INDEX_HTML = """<!doctype html>
   <button class="intent" onclick="injectSign('PEDESTRIAN')">🚶 PED</button>
   <button class="intent" onclick="injectSign('TRAFFIC_RED')">🔴 RED</button>
   <button class="intent" onclick="injectSign('TRAFFIC_GREEN')">🟢 GREEN</button>
-  <button class="intent" onclick="injectSign('NPC_VEHICLE')">🚗 NPC</button>
 </div>
 <div class="legend">
   <span class="swatch" style="background:#00ff00"></span>예측 중앙선
@@ -903,9 +968,9 @@ def main():
     print("rover serial 연결 시도 ...")
     rover = RoverSerial(ROVER_PORT, ROVER_BAUD)
 
-    print("FSM + SignDetector (stub) 초기화 ...")
+    print(f"FSM + SignDetector 초기화 (YOLO weights: {os.path.basename(YOLO_WEIGHTS)}) ...")
     fsm = DriveStateMachine(log=True)
-    sign_detector = SignDetector()   # 현재 stub. YOLO 학습 후 교체.
+    sign_detector = SignDetector(weights=YOLO_WEIGHTS)
 
     print("inference 워커 시작 ...")
     infer_worker = InferenceWorker(state, fsm, sign_detector)

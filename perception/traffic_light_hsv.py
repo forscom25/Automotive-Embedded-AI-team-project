@@ -17,24 +17,83 @@ OpenCV HSV 범위:
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
 
-# HSV 임계값 (트랙에서 튜닝)
-# (low_h, low_s, low_v), (high_h, high_s, high_v)
-RED_RANGES = (
-    ((75, 0, 122), (128, 255, 255)),
-)
-GREEN_RANGE = ((40, 60, 60), (90,
-                               255, 255))
+# ============================================================
+# Config loader
+# ============================================================
+# HSV 임계값은 configs/traffic_light_hsv.json 에서 로드.
+# tune_traffic_hsv.py 로 측정 후 JSON 수정.
 
-# 박스 안에서 색 픽셀이 차지해야 하는 최소 비율 (이하면 unknown)
-MIN_PIXEL_RATIO = 0.02
-# 한쪽이 다른쪽보다 이 배 이상 많으면 그 색으로 결정 (애매하면 unknown)
-DOMINANCE_RATIO = 1.5
+_DEFAULTS = {
+    # (low_h, low_s, low_v), (high_h, high_s, high_v)
+    "red_ranges": (((75, 0, 122), (128, 255, 255)),),
+    "green_range": ((40, 60, 60), (90, 255, 255)),
+    "min_pixel_ratio": 0.02,
+    "dominance_ratio": 1.5,
+}
+
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "configs", "traffic_light_hsv.json"
+)
+
+
+def _to_range_tuple(r) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+    lo, hi = r
+    return (tuple(int(x) for x in lo), tuple(int(x) for x in hi))
+
+
+def load_config(json_path: Optional[str] = None) -> dict:
+    """configs/traffic_light_hsv.json 로드 → _DEFAULTS 와 merge."""
+    path = json_path or DEFAULT_CONFIG_PATH
+    cfg = {
+        "red_ranges": tuple(_DEFAULTS["red_ranges"]),
+        "green_range": _DEFAULTS["green_range"],
+        "min_pixel_ratio": _DEFAULTS["min_pixel_ratio"],
+        "dominance_ratio": _DEFAULTS["dominance_ratio"],
+    }
+    if not os.path.exists(path):
+        return cfg
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[traffic_light_hsv] config JSON 로드 실패 ({path}): {e}")
+        return cfg
+    if "red_ranges" in raw and isinstance(raw["red_ranges"], list):
+        cfg["red_ranges"] = tuple(_to_range_tuple(r) for r in raw["red_ranges"])
+    if "green_range" in raw:
+        cfg["green_range"] = _to_range_tuple(raw["green_range"])
+    if "min_pixel_ratio" in raw:
+        cfg["min_pixel_ratio"] = float(raw["min_pixel_ratio"])
+    if "dominance_ratio" in raw:
+        cfg["dominance_ratio"] = float(raw["dominance_ratio"])
+    return cfg
+
+
+# 모듈 import 시점에 JSON 로드. 런타임 갱신은 set_config() 로.
+_cfg = load_config()
+RED_RANGES = _cfg["red_ranges"]
+GREEN_RANGE = _cfg["green_range"]
+MIN_PIXEL_RATIO = _cfg["min_pixel_ratio"]
+DOMINANCE_RATIO = _cfg["dominance_ratio"]
+
+
+def set_config(json_path: Optional[str] = None) -> None:
+    """런타임에 JSON 다시 읽어 모듈 globals 갱신 (트랙 도중 튜닝용)."""
+    global RED_RANGES, GREEN_RANGE, MIN_PIXEL_RATIO, DOMINANCE_RATIO
+    c = load_config(json_path)
+    RED_RANGES = c["red_ranges"]
+    GREEN_RANGE = c["green_range"]
+    MIN_PIXEL_RATIO = c["min_pixel_ratio"]
+    DOMINANCE_RATIO = c["dominance_ratio"]
 
 
 @dataclass

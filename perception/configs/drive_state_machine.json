@@ -1,0 +1,32 @@
+{
+  "_comment": "DriveStateMachine 튜닝값. 시간상수/cooldown/NPC peak/PED clear. 트랙에서 실측 후 조정.",
+
+  "stop_duration_s": 3.0,
+  "_stop_comment": "STOP 표지판 정지 시간",
+
+  "roundabout_right_t": 4.0,
+  "_rr_comment": "우회전 회전교차로 open-loop 시간 (3시 방향 탈출까지)",
+
+  "roundabout_left_enter_t": 2.5,
+  "roundabout_left_loop_t":  6.0,
+  "roundabout_left_exit_t":  2.5,
+  "_rl_comment": "좌회전 회전교차로 3 phase: ENTER(R) -> LOOP(L, ~270°) -> EXIT(R)",
+
+  "min_entry_observe_s": 1.5,
+  "_min_obs_comment": "ROUNDABOUT_ENTRY 최소 정지 시간 (좌/우 공통)",
+
+  "entry_max_wait_s": 5.0,
+  "_max_wait_comment": "ROUNDABOUT_ENTRY 안전망 timeout (우회전 한정)",
+
+  "ped_clear_ticks": 15,
+  "_ped_comment": "보행자 표지판 미감지가 N tick 누적되면 cruise 복귀",
+
+  "stop_cooldown_s": 5.0,
+  "roundabout_cooldown_s": 2.0,
+  "_cd_comment": "이벤트별 cooldown — 같은 표지판 재트리거 방어 (잔상 detection 무시)",
+
+  "npc_drop_ratio":  0.7,
+  "npc_drop_frames": 5,
+  "npc_lost_frames": 5,
+  "_npc_comment": "ROUNDABOUT_ENTRY NPC peak detection. current < max*drop_ratio 가 K프레임 연속이면 release. 미검출 K프레임도 release."
+}

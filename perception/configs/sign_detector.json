@@ -1,0 +1,26 @@
+{
+  "_comment": "SignDetector 튜닝값. measure_sign_area.py 로 area_ratio 측정 후 갱신.",
+
+  "yolo": {
+    "_comment": "YOLO 추론 파라미터. imgsz 는 best.engine 빌드 시점 입력 크기와 일치 필수 (TRT 고정 shape).",
+    "conf": 0.4,
+    "iou": 0.5,
+    "imgsz": 640
+  },
+
+  "sticky_frames": 2,
+  "_sticky_comment": "N 프레임 연속 잡혀야 confirmed (false positive 방어)",
+
+  "abs_min_area_px": 100.0,
+  "_abs_min_comment": "bbox 면적 절대 floor (px²). 노이즈 박스 제거용",
+
+  "area_ratio_min": {
+    "_comment": "클래스별 박스 area_ratio (박스면적/프레임면적) 임계값. 'trigger 시작 위치' 값. 이 값 이상이어야 confirmed 로 격상.",
+    "turn_left":  0.0043,
+    "turn_right": 0.0043,
+    "stop":       0.020,
+    "pedestrian": 0.015,
+    "traffic":    0.003,
+    "car":        0.002
+  }
+}
