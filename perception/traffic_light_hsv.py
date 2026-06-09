@@ -38,6 +38,10 @@ _DEFAULTS = {
     "green_range": ((40, 60, 60), (90, 255, 255)),
     "min_pixel_ratio": 0.02,
     "dominance_ratio": 1.5,
+    # 녹색이 이 비율 이상이면 빨강 무시하고 green 으로 결정.
+    # 신호등 하우징의 빨강이 가까이서 dominance 를 깨는 문제 방지.
+    # 0 으로 두면 우선순위 비활성.
+    "green_priority_ratio": 0.03,
 }
 
 DEFAULT_CONFIG_PATH = os.path.join(
@@ -58,6 +62,7 @@ def load_config(json_path: Optional[str] = None) -> dict:
         "green_range": _DEFAULTS["green_range"],
         "min_pixel_ratio": _DEFAULTS["min_pixel_ratio"],
         "dominance_ratio": _DEFAULTS["dominance_ratio"],
+        "green_priority_ratio": _DEFAULTS["green_priority_ratio"],
     }
     if not os.path.exists(path):
         return cfg
@@ -75,6 +80,8 @@ def load_config(json_path: Optional[str] = None) -> dict:
         cfg["min_pixel_ratio"] = float(raw["min_pixel_ratio"])
     if "dominance_ratio" in raw:
         cfg["dominance_ratio"] = float(raw["dominance_ratio"])
+    if "green_priority_ratio" in raw:
+        cfg["green_priority_ratio"] = float(raw["green_priority_ratio"])
     return cfg
 
 
@@ -84,16 +91,19 @@ RED_RANGES = _cfg["red_ranges"]
 GREEN_RANGE = _cfg["green_range"]
 MIN_PIXEL_RATIO = _cfg["min_pixel_ratio"]
 DOMINANCE_RATIO = _cfg["dominance_ratio"]
+GREEN_PRIORITY_RATIO = _cfg["green_priority_ratio"]
 
 
 def set_config(json_path: Optional[str] = None) -> None:
     """런타임에 JSON 다시 읽어 모듈 globals 갱신 (트랙 도중 튜닝용)."""
     global RED_RANGES, GREEN_RANGE, MIN_PIXEL_RATIO, DOMINANCE_RATIO
+    global GREEN_PRIORITY_RATIO
     c = load_config(json_path)
     RED_RANGES = c["red_ranges"]
     GREEN_RANGE = c["green_range"]
     MIN_PIXEL_RATIO = c["min_pixel_ratio"]
     DOMINANCE_RATIO = c["dominance_ratio"]
+    GREEN_PRIORITY_RATIO = c["green_priority_ratio"]
 
 
 @dataclass
@@ -127,6 +137,20 @@ def _green_mask(hsv: np.ndarray) -> np.ndarray:
     )
 
 
+def _decide_color(red_n: int, green_n: int, red_r: float, green_r: float) -> str:
+    if red_r < MIN_PIXEL_RATIO and green_r < MIN_PIXEL_RATIO:
+        return "unknown"
+    # 신호등 하우징의 빨강이 가까이서 면적을 키워도, 녹색 LED 가 점등돼
+    # 일정 비율 이상 보이면 빨강은 꺼진 상태이므로 무조건 green.
+    if GREEN_PRIORITY_RATIO > 0 and green_r >= GREEN_PRIORITY_RATIO:
+        return "green"
+    if red_n >= DOMINANCE_RATIO * max(1, green_n):
+        return "red"
+    if green_n >= DOMINANCE_RATIO * max(1, red_n):
+        return "green"
+    return "unknown"
+
+
 def classify_patch(bgr_patch: np.ndarray) -> TrafficColor:
     """bbox 안의 BGR 패치 → 색상.
 
@@ -144,13 +168,7 @@ def classify_patch(bgr_patch: np.ndarray) -> TrafficColor:
     red_r = red_n / total
     green_r = green_n / total
 
-    if red_r < MIN_PIXEL_RATIO and green_r < MIN_PIXEL_RATIO:
-        return TrafficColor("unknown", red_r, green_r)
-    if red_n >= DOMINANCE_RATIO * max(1, green_n):
-        return TrafficColor("red", red_r, green_r)
-    if green_n >= DOMINANCE_RATIO * max(1, red_n):
-        return TrafficColor("green", red_r, green_r)
-    return TrafficColor("unknown", red_r, green_r)
+    return TrafficColor(_decide_color(red_n, green_n, red_r, green_r), red_r, green_r)
 
 
 def crop_bbox(bgr: np.ndarray, xyxy, pad: int = 0):
@@ -187,14 +205,7 @@ def inspect_patch(bgr_patch: np.ndarray):
     green_n = int(cv2.countNonZero(gm))
     red_r = red_n / total
     green_r = green_n / total
-    if red_r < MIN_PIXEL_RATIO and green_r < MIN_PIXEL_RATIO:
-        col = "unknown"
-    elif red_n >= DOMINANCE_RATIO * max(1, green_n):
-        col = "red"
-    elif green_n >= DOMINANCE_RATIO * max(1, red_n):
-        col = "green"
-    else:
-        col = "unknown"
+    col = _decide_color(red_n, green_n, red_r, green_r)
     return TrafficColor(col, red_r, green_r), rm, gm
 
 

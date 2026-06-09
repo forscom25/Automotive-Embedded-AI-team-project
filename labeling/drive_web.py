@@ -57,7 +57,7 @@ MAX_SPEED = 0.2           # JS 가 보내는 speed 의 한계 (W/S 가속 한계
 #   0.4~0.6 = 자연스러운 코너 (안쪽 휠도 회전 유지)
 #   1.0     = 안쪽 휠 정지
 #   >1.0    = 안쪽 휠 역회전 (제자리 선회 비슷, 자연스럽지 않음)
-CORNER_GAIN = 1.0
+CORNER_GAIN = 0.9
 # A/D 단독 (정지 중 회전) — pivot 모드. 양쪽 휠 반대 방향, |출력| ≤ WHEEL_MAX
 PIVOT_SPEED = 0.35
 PIVOT_DEADZONE = 0.05     # |speed| 이 이 이하면 pivot 모드 (정지 간주)

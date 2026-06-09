@@ -3,7 +3,7 @@
 
 drive_web.py 패턴을 따라 SSH 평문 세션에서도 WASD hold 와 라이브 뷰가 동작.
 
-브라우저에서 http://<jetson-ip>:8081/ 접속:
+브라우저에서 http://192.168.0.42:8081/ 접속:
   - cam0 영상 + YOLO 박스 오버레이
   - WASD = 주행 (브라우저 keydown/keyup 으로 정확한 hold 감지)
   - SPACE = 비상 정지
@@ -63,12 +63,12 @@ SEND_PERIOD_S = 0.05
 
 # best.pt 6 클래스: car, pedestrian, stop, traffic, turn_left, turn_right
 # 신호등은 단일 'traffic' 클래스로 학습하고 적/녹은 HSV 후처리로 판별.
+# 'car' 는 Sign 으로 다루지 않고 npc_bbox 채널로 별도 전달 (회전교차로 진입 yield 전용).
 NAME_TO_SIGN = {
     "turn_left":  Sign.TURN_LEFT,
     "turn_right": Sign.TURN_RIGHT,
     "stop":       Sign.STOP,
     "pedestrian": Sign.PEDESTRIAN,
-    "car":        Sign.NPC_VEHICLE,
     # 'traffic' 은 HSV 판별 후 'traffic_red'/'traffic_green' 으로 변환되어 들어옴
     "traffic_red":   Sign.TRAFFIC_RED,
     "traffic_green": Sign.TRAFFIC_GREEN,
@@ -309,18 +309,31 @@ class InferenceWorker(threading.Thread):
             r = results[0]
             boxes = r.boxes
 
-            # 최상위 detection 추출
+            # Sign 후보 (car 제외) 중 최고 conf 1개 + NPC car 중 bbox 가장 큰 것 1개
             top_name = None
             top_conf = 0.0
             top_bbox = None
+            npc_bbox = None
+            npc_area = 0.0
             if boxes is not None and len(boxes) > 0:
                 confs = boxes.conf.cpu().numpy()
                 clss = boxes.cls.cpu().numpy().astype(int)
                 xyxy = boxes.xyxy.cpu().numpy()
-                i = int(confs.argmax())
-                top_name = names.get(int(clss[i]), str(clss[i]))
-                top_conf = float(confs[i])
-                top_bbox = xyxy[i]
+                for i in range(len(boxes)):
+                    name = names.get(int(clss[i]), str(clss[i]))
+                    x1, y1, x2, y2 = xyxy[i]
+                    if name == "car":
+                        area = float((x2 - x1) * (y2 - y1))
+                        if area > npc_area:
+                            npc_area = area
+                            npc_bbox = (float(x1), float(y1),
+                                        float(x2), float(y2))
+                    else:
+                        c = float(confs[i])
+                        if c > top_conf:
+                            top_conf = c
+                            top_name = name
+                            top_bbox = xyxy[i]
 
             # 'traffic' 단일 클래스 → HSV 후처리로 red/green 분리
             traffic_color = None
@@ -337,8 +350,19 @@ class InferenceWorker(threading.Thread):
             sign = NAME_TO_SIGN.get(top_name, Sign.NONE) if stable and top_name else Sign.NONE
             conf = top_conf if sign != Sign.NONE else 0.0
 
+            sign_bbox = None
+            if top_bbox is not None and sign != Sign.NONE:
+                x1, y1, x2, y2 = top_bbox
+                sign_bbox = (float(x1), float(y1), float(x2), float(y2))
+
             # FSM tick
-            p = Perception(detected_sign=sign, sign_confidence=conf)
+            p = Perception(
+                detected_sign=sign,
+                sign_confidence=conf,
+                sign_bbox=sign_bbox,
+                npc_bbox=npc_bbox,
+                npc_area=npc_area,
+            )
             cur_state = self.fsm.tick(p)
 
             sign_disp = top_name if top_name else "NONE"
@@ -603,7 +627,7 @@ def parse_args():
     p.add_argument("--weights", default=default_weights(),
                    help="YOLO 가중치. .engine(TRT) 우선, 없으면 .pt")
     p.add_argument("--conf", type=float, default=0.5)
-    p.add_argument("--imgsz", type=int, default=416,
+    p.add_argument("--imgsz", type=int, default=640,
                    help="YOLO 입력 크기. .engine 은 export 때 값과 동일해야 함")
     p.add_argument("--infer-hz", type=float, default=15.0,
                    help="YOLO 추론 빈도(Hz). .engine 쓰면 높여도 OK")

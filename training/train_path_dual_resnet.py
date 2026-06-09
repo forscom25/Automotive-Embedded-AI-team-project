@@ -225,6 +225,8 @@ def main():
         optimizer, T_max=NUM_EPOCHS,
     )
 
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+
     history = {
         "train_loss": [], "val_loss": [],
         "val_err_px": [], "val_err_px_per_guide": [],

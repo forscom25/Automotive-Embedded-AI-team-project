@@ -562,7 +562,7 @@ class CameraWorker(threading.Thread):
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--weights", default=os.path.join(PROJECT_DIR, "weights", "best.pt"))
+    p.add_argument("--weights", default=os.path.join(PROJECT_DIR, "weights", "best.engine"))
     p.add_argument("--conf", type=float, default=0.25)
     p.add_argument("--iou", type=float, default=0.35,
                    help="NMS IoU 임계값. 낮추면 겹친 중복 박스를 더 강하게 제거")

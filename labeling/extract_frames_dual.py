@@ -28,12 +28,12 @@ IMAGE_DIR = os.path.join(PROJECT_DIR, "dataset", "images")
 # ---- 명시적 비디오 경로 지정 (선택) ----
 # 둘 다 채우면 이 페어 하나만 추출. 둘 다 비우면 VIDEO_DIR 안에서 자동 탐색.
 # 절대경로, 상대경로(현재 스크립트 위치 기준) 둘 다 OK.
-CAM0_VIDEO = ""   # 예: "dataset/videos/record_cam0_20260515-163830.mp4"
-CAM1_VIDEO = ""   # 예: "dataset/videos/record_cam1_20260515-163830.mp4"
+CAM0_VIDEO = "dataset/videos/record_cam0_20260525-192015.mp4"   # 예: "dataset/videos/record_cam0_20260515-163830.mp4"
+CAM1_VIDEO = "dataset/videos/record_cam1_20260525-192015.mp4"   # 예: "dataset/videos/record_cam1_20260515-163830.mp4"
 # 명시 경로 사용 시 출력 폴더 태그 (dual_<TAG>). 비우면 cam0 파일명에서 timestamp 자동 추출 시도.
 OUTPUT_TAG = ""
 
-SAMPLE_FPS = 5          # 원본 30fps -> 6 프레임마다 1장
+SAMPLE_FPS = 3          # 원본 30fps -> 6 프레임마다 1장
 JPEG_QUALITY = 90
 
 

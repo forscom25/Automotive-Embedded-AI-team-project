@@ -16,7 +16,7 @@
      $ python3 project/sample_hsv.py <image> --gui
 
 옵션:
-  --weights  YOLO 가중치 (기본 project/best.pt)
+  --weights  YOLO 가중치 (기본 project/weights/best.engine, 없으면 --weights .../best.pt 명시)
   --conf     YOLO 신뢰도 임계값 (기본 0.25)
   --pad      박스 안쪽으로 줄이기 (기본 0). LED 만 보고 싶을 때 사용.
              예: --pad 4 -> 박스 사방 4px 줄여서 테두리 배경 제외.
@@ -390,8 +390,8 @@ def main():
     ap.add_argument("--port", type=int, default=8085,
                     help="--web 포트 (기본 8085)")
     ap.add_argument("--weights",
-                    default=os.path.join(PROJECT_DIR, "weights", "best.pt"),
-                    help="YOLO 가중치 경로 (기본: project/weights/best.pt)")
+                    default=os.path.join(PROJECT_DIR, "weights", "best.engine"),
+                    help="YOLO 가중치 경로 (기본: project/weights/best.engine)")
     ap.add_argument("--conf", type=float, default=0.25,
                     help="YOLO 신뢰도 임계값 (기본 0.25)")
     ap.add_argument("--pad", type=int, default=0,

@@ -1,0 +1,43 @@
+{
+  "_comment": "autodrive_with_manual_dual_web.py 튜닝 파라미터. autodrive.json 동일 항목 + MANUAL 모드 관련 추가.",
+
+  "model_path": "weights/rover_model_trained_0522_ver3.pth",
+  "yolo_weights": "weights/best.engine",
+  "kws_model_path": "weights/kws_stream_deploy.pth",
+  "kws_model_type": "stream",
+  "_kws_model_type_comment": "softmax | stream — stream 은 perception.voice_detector_stream (StreamingKWSDetector 어댑터) 사용.",
+  "_kws_comment": "KWS 음성 모델 경로 (PROJECT_DIR 기준). 재학습 시 새 .pth 로 이 줄만 교체.",
+
+  "lookahead_idx": 4,
+  "default_intent": "S",
+
+  "rover_port": "/dev/ttyUSB0",
+  "rover_baud": 115200,
+  "invert_controls": true,
+
+  "cruise_speed": 0.20,
+  "steer_kp": 1.5,
+
+  "w_cam0": 1.0,
+  "w_cam1": 0.0,
+  "cam0_x_offset": 0.0,
+  "cam1_x_offset": 0.0,
+  "w_asymmetry": 0.0,
+  "w_asymmetry_threshold": 0.3,
+
+  "max_speed": 0.20,
+  "max_steer": 1.0,
+  "wheel_max": 0.35,
+  "corner_gain": 1.0,
+  "pivot_speed": 0.35,
+  "pivot_deadzone": 0.02,
+  "steer_trim": 0.0,
+
+  "inference_fail_timeout_s": 0.5,
+
+  "control_timeout_s": 0.5,
+  "_ctrl_timeout_comment": "MANUAL 모드 키 입력 끊김 (>이 값) 시 자동 0 (drive_web 과 동일).",
+
+  "yolo_viz_cam1": true,
+  "_viz_comment": "cam1 에도 YOLO 추론해서 시각화. False 면 cam0 만 (latency 절반). state machine 은 항상 cam0 만 사용."
+}

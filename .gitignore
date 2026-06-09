@@ -19,16 +19,24 @@ Thumbs.db
 .idea/
 .vscode/
 
-# ML artifacts: weights / engines (too large; back up separately)
+# ML artifacts: weights / engines / onnx exports (too large; back up separately)
 weights/*.pth
 weights/*.pt
 weights/*.engine
+weights/*.onnx
+weights/*.onnx.data
 weights/*.pretune_bak
 models_v1/
 
-# Dataset: images & videos (back up separately). annotations 만 commit.
+# Dataset: images & videos & audio (back up separately as tar.gz). annotations 만 commit.
 dataset/images*/
 dataset/videos/
+dataset/voice/
+dataset/voice_bad/
+dataset/noise/
+
+# annotation 실험 백업 (preL45*_bak 등 로컬 잔재)
+dataset/annotations/*_bak_*
 
 # 자동 생성 로그
 logs/

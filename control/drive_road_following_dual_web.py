@@ -50,7 +50,7 @@ from control.steer_math import clip, compute_LR, WheelConfig
 # ==================== 사용자 편집 영역 ====================
 
 # 모델 (path-following: 5점 + intent 입력)
-MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "road_following_path_resnet18_model.pth")
+MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "rover_model_trained_0522_ver3.pth")
 
 # 5점 중 어느 점을 메인 마커로 강조할지 (0=가장 멀리 y=180, 4=가장 가까이 y=300)
 LOOKAHEAD_IDX = 4
@@ -93,7 +93,9 @@ WHEEL_MAX = 0.35          # 휠 출력 절대 한계 (stall friction 임계 위 
 # rover 액추에이터 프레임 (INVERT 적용 이후). 0.0 = 보정 없음.
 # 직진할 때 끌리는 반대 방향으로 ±0.02 단위로 시작해 미세조정.
 # 부호 양수/음수는 INVERT 와 합쳐서 실측으로 결정.
-STEER_TRIM = -0.08
+# 0526 모터 브라켓 교체로 재캘리브 필요. 일단 0 으로 두고 어느 쪽 편향인지 측정.
+# 이전: -0.08
+STEER_TRIM = 0.00
 DEBUG_WHEELS = True       # 휠 명령 변화 시 콘솔에 L, R 출력
 CONTROL_TIMEOUT_S = 0.5
 SEND_PERIOD_S = 0.05
@@ -105,8 +107,8 @@ TRAIL_COLOR = (0, 200, 255)    # BGR — 주황
 
 # ---- YOLO 표지판 검출 (시각화) ----
 YOLO_ENABLED = True
-YOLO_WEIGHTS = os.path.join(PROJECT_DIR, "weights", "best.pt")
-YOLO_IMGSZ = 384              # 320 / 384 / 416 / 640 (작을수록 빠름, 정확도 ↓)
+YOLO_WEIGHTS = os.path.join(PROJECT_DIR, "weights", "best.engine")
+YOLO_IMGSZ = 640              # best.engine 은 빌드 시점 input size 고정 (TRT). 640 으로 빌드된 상태.
 YOLO_CONF = 0.4
 YOLO_IOU = 0.5
 YOLO_ON_CAM0 = True            # cam0 (right) 에 YOLO 적용
@@ -718,6 +720,10 @@ let steer = 0, speed = 0;
 const STEP_SPEED = 0.02, STEP_STEER = 0.5;
 const MAX_SPEED = 0.2,  MAX_STEER = 1.0;
 const SPEED_DECAY = 0.955, STEER_DECAY = 0.72;
+// A/D 단독 누름 시 강제되는 최소 전진 속도 (PIVOT_DEADZONE 보다 커야 차동 모드 진입)
+const TURN_MIN_SPEED = 0.10;
+// Q/E 피벗 시 steer 강제값 (compute_LR 피벗 모드는 speed≈0 + steer 사용)
+const PIVOT_STEER_MAG = 1.0;
 
 function updateKeyVis() {
   ['w','a','s','d',' '].forEach(k => {
@@ -732,6 +738,8 @@ function normalizeKey(e) {
     case 'KeyS': case 'ArrowDown':  return 's';
     case 'KeyA': case 'ArrowLeft':  return 'a';
     case 'KeyD': case 'ArrowRight': return 'd';
+    case 'KeyQ':                    return 'q';   // CCW 피벗
+    case 'KeyE':                    return 'e';   // CW 피벗
     case 'Space':                   return ' ';
   }
   return null;
@@ -791,12 +799,29 @@ async function setIntent(it) {
 // MJPEG 대역폭 줄였으므로 Wi-Fi 혼잡 환경에서도 큐 누적 없이 흐를 가능성.
 setInterval(() => {
   if (keys.has(' ')) { steer = 0; speed = 0; }
-  if (keys.has('w')) speed += STEP_SPEED;
-  else if (keys.has('s')) speed -= STEP_SPEED;
-  else speed *= SPEED_DECAY;
-  if (keys.has('a')) steer -= STEP_STEER;
-  else if (keys.has('d')) steer += STEP_STEER;
-  else steer *= STEER_DECAY;
+
+  // Q/E 피벗 — speed=0 + 큰 steer 로 compute_LR 의 pivot 모드 진입.
+  // 일반 누적 처리보다 우선. (W/S 와 동시 누름 시에도 피벗 우선)
+  if (keys.has('q')) {
+    steer = -PIVOT_STEER_MAG;   // CCW
+    speed = 0;
+  } else if (keys.has('e')) {
+    steer = +PIVOT_STEER_MAG;   // CW
+    speed = 0;
+  } else {
+    if (keys.has('w')) speed += STEP_SPEED;
+    else if (keys.has('s')) speed -= STEP_SPEED;
+    else speed *= SPEED_DECAY;
+    if (keys.has('a')) steer -= STEP_STEER;
+    else if (keys.has('d')) steer += STEP_STEER;
+    else steer *= STEER_DECAY;
+
+    // A/D 단독 누름 시 자동 전진 — 피벗 모드 회피, "전진하며 선회" 동작 보장
+    if ((keys.has('a') || keys.has('d')) && !keys.has('w') && !keys.has('s')) {
+      if (speed < TURN_MIN_SPEED) speed = TURN_MIN_SPEED;
+    }
+  }
+
   speed = clip(speed, MAX_SPEED);
   steer = clip(steer, MAX_STEER);
 

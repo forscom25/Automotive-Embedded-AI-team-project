@@ -1,0 +1,23 @@
+{
+  "_comment": "VoiceDetector (KWS) 런타임 튜닝. 학습 전처리 파라미터(mel 등)는 kws/audio_features.py 에 잠겨 있고, 여기는 추론 측 게이팅/타이밍만 다룬다.",
+  "_mic_device": "K66 USB = sounddevice index 0. record_voice.py --list-devices 로 확인.",
+  "mic_device": 0,
+
+  "_conf_threshold": "softmax 최고 확률 임계. 이하면 NONE. 오인식 잦으면 ↑, 잘 안 잡히면 ↓.",
+  "conf_threshold": 0.85,
+
+  "_sticky_k": "연속 N 추론 윈도우가 같은 라벨이어야 확정 (1회성 오인식 차단). 한 발화가 슬라이딩 윈도우로 자연히 채움 — 반복 발화 아님.",
+  "sticky_k": 2,
+
+  "_vad_rms_floor": "윈도우 RMS 이 값 미만이면 무음으로 보고 추론 스킵. 마이크 게인에 맞춰 조정.",
+  "vad_rms_floor": 0.015,
+
+  "_hop_s": "추론 주기(초). 윈도우 슬라이드 간격.",
+  "hop_s": 0.25,
+
+  "_hold_s": "확정 후 detect() 가 Sign 을 유지 반환하는 시간 — FSM 이 확실히 한 번 보게.",
+  "hold_s": 0.6,
+
+  "_refractory_s": "확정 직후 재트리거 차단 시간(발화 꼬리/잔향 방어).",
+  "refractory_s": 1.5
+}

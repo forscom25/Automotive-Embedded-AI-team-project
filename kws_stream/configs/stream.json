@@ -1,0 +1,31 @@
+{
+  "_comment": "스트리밍 KWS (StreamingKWS, max-pool BCE) 학습 설정. train_stream.py 가 사용.",
+  "name": "stream_dstcn",
+
+  "channels": 64,
+  "kernel": 3,
+  "dilations": [1, 2, 4, 8, 16, 32],
+  "use_bn": true,
+  "dropout": 0.1,
+
+  "clip_seconds": 3.0,
+  "context_seconds": 1.5,
+
+  "pos_prob": 0.6,
+  "command_gain": [0.6, 1.0],
+  "noise_canvas_prob": 0.85,
+  "noise_gain": [0.2, 1.0],
+  "partial_neg_prob": 0.5,
+
+  "lr": 0.001,
+  "weight_decay": 0.0001,
+  "lr_schedule": "cosine",
+  "epochs": 25,
+  "batch_size": 32,
+  "steps_per_epoch": 300,
+  "val_clips": 800,
+  "num_workers": 0,
+  "seed": 42,
+
+  "threshold": 0.6
+}

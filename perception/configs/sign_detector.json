@@ -3,7 +3,7 @@
 
   "yolo": {
     "_comment": "YOLO 추론 파라미터. imgsz 는 best.engine 빌드 시점 입력 크기와 일치 필수 (TRT 고정 shape).",
-    "conf": 0.4,
+    "conf": 0.6,
     "iou": 0.5,
     "imgsz": 640
   },
@@ -18,9 +18,9 @@
     "_comment": "클래스별 박스 area_ratio (박스면적/프레임면적) 임계값. 'trigger 시작 위치' 값. 이 값 이상이어야 confirmed 로 격상.",
     "turn_left":  0.0043,
     "turn_right": 0.0043,
-    "stop":       0.020,
-    "pedestrian": 0.015,
-    "traffic":    0.003,
+    "stop":       0.01,
+    "pedestrian": 0.007,
+    "traffic":    0.0027,
     "car":        0.002
   }
 }

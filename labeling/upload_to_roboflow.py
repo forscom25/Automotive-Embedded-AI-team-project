@@ -5,8 +5,8 @@ from roboflow import Roboflow
 
 WORKSPACE = "chachaping"
 PROJECT = "embededlabeling"
-IMAGE_GLOB = "/home/ircv13/HYU-ECL3003/rover/project/dataset/images/dual_20260520-*/cam*/*.jpg"
-BATCH_NAME = "traffic_lights_20260520"
+IMAGE_GLOB = "/home/ircv13/HYU-ECL3003/rover/project/dataset/images/dual_20260522-*/cam*/*.jpg"
+BATCH_NAME = "rover_20260522"
 SAMPLE_STRIDE = int(os.environ.get("SAMPLE_STRIDE", "1"))  # 1=전부, 5=5장마다 1장
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKPOINT = os.path.join(PROJECT_DIR, "logs", "upload_done.txt")

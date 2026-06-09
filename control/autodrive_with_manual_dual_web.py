@@ -11,8 +11,10 @@ autodrive_road_following_dual_web.py 의 자율 주행 위에 drive_road_followi
   [START AUTO] / [STOP AUTO] 또는 'M' 키로 토글.
   AUTO 가 OFF 이면 자동으로 MANUAL 모드. (WASD 키 입력 처리)
 
-키보드:
-  W/S/A/D       전/후진 / 좌/우 (MANUAL 모드)
+키보드 (MANUAL 모드):
+  W / S         전 / 후진 (속도 누적)
+  A / D         전진하며 좌 / 우 선회 (단독 누름 시 자동 최소 전진 적용)
+  Q / E         제자리 좌 / 우 피벗 (CCW / CW, speed=0 + 큰 steer)
   Space         E-STOP (모드 무관)
   M             AUTO ↔ MANUAL 토글
   1/2/3         intent = L / S / R
@@ -54,39 +56,104 @@ from perception.drive_state_machine import (
     Perception, state_to_intent_speed,
 )
 from perception.sign_detector import Sign, SignDetector
+from perception.voice_detector import VoiceDetector
 from control.steer_math import (
     clip, compute_LR, predictions_to_steer, WheelConfig, SteerConfig,
 )
 
 
-# ==================== 사용자 편집 영역 ====================
+# ==================== 설정 로드 ====================
+# 튜닝 빈도 높은 파라미터는 control/configs/autodrive_with_manual.json 에서 로드.
+# (UI / 캡처 / 시각화 / 디버그 상수는 코드 하단에 그대로 둠.)
 
-# 모델 (path-following: 5점 + intent 입력)
-# - road_following_path_resnet18_model.pth : 5/21 Jetson 학습 (val 0.0079, sens 0.33)
-# - rover_model_trained_0521.pth           : 5/21 Colab 학습, 수정 annotation (val 0.0272, sens 0.19)
-# - rover_model_trained_0522_oversampleL2.pth : 5/22 Colab, flip OFF + L×2 oversample (val 0.0220, sens 0.24)
-# - rover_model_trained_0522_jetson_28ep.pth  : 5/22 Jetson, flip OFF + L×2 + 회전교차로 데이터 (val 0.0070, sens 0.35)
-# - rover_model_trained_0522_jetson_40ep.pth  : 5/22 Jetson resume 29~40, best@38 (val 0.0045, sens 0.368)
-# - rover_model_trained_0522_ver3.pth         : 5/23 120 epoch full train (val 0.0047, err_px 17.4, sens 0.397) ★ best
-MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "rover_model_trained_0522_ver3.pth")
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "configs", "autodrive_with_manual.json")
 
-# look-ahead 가이드 인덱스 — 5점 중 어느 점을 steer 산출에 사용할지.
-# 0=y180 (가장 멀리), 1=y210, 2=y240 (중간), 3=y270, 4=y300 (가장 가까이).
-# 멀수록 anticipatory (곡선 미리 예측 가능), 가까울수록 reactive.
-# IDX=3 (가까이) → 반응 늦음, 곡선에서 이탈 큼. IDX=1 (멀리) 권장.
-# LOOKAHEAD 바꿀 때 CAM0_X_OFFSET 도 재캘리브 필요 (perspective 다름).
-LOOKAHEAD_IDX = 4
+_DEFAULTS = {
+    "model_path": "weights/rover_model_trained_0522_ver3.pth",
+    "yolo_weights": "weights/best.engine",
+    "kws_model_path": "weights/kws_legacy_cv_final.pth",
+    "kws_model_type": "softmax",   # "softmax" (kws_model_cv/stage7) | "stream" (kws_stream)
+    "lookahead_idx": 4,
+    "default_intent": "S",
+    "rover_port": "/dev/ttyUSB0",
+    "rover_baud": 115200,
+    "invert_controls": True,
+    "cruise_speed": 0.20,
+    "steer_kp": 1.5,
+    "w_cam0": 1.0,
+    "w_cam1": 0.0,
+    "cam0_x_offset": 0.0,
+    "cam1_x_offset": 0.0,
+    "w_asymmetry": 0.0,
+    "w_asymmetry_threshold": 0.3,
+    "max_speed": 0.20,
+    "max_steer": 1.0,
+    "wheel_max": 0.35,
+    "corner_gain": 1.0,
+    "pivot_speed": 0.35,
+    "pivot_deadzone": 0.02,
+    "steer_trim": 0.0,
+    "inference_fail_timeout_s": 0.5,
+    "control_timeout_s": 0.5,
+    "yolo_viz_cam1": True,
+}
 
-# Intent 초기값 (브라우저에서 토글로 변경 가능). "L"/"S"/"R"
-DEFAULT_INTENT = "S"
 
-# YOLO 표지판/차량 검출 (state machine 트리거용)
-# 가중치 경로만 여기 두고, conf/iou/imgsz/sticky_frames/abs_min_area_px/area_ratio 는
-# perception/configs/sign_detector.json 에서 SignDetector 가 자체 로드.
-YOLO_WEIGHTS = os.path.join(PROJECT_DIR, "weights", "best.engine")  # TensorRT 최적화본
-YOLO_VIZ_CAM1 = True    # cam1 에도 YOLO 추론해서 시각화. False 면 cam0 만 (latency 절반).
+def _load_autodrive_config(path=CONFIG_PATH):
+    cfg = dict(_DEFAULTS)
+    if os.path.exists(path):
+        with open(path) as f:
+            user_cfg = json.load(f)
+        for k, v in user_cfg.items():
+            if k.startswith("_"):  # comment keys (_xxx_comment)
+                continue
+            cfg[k] = v
+        print(f"[config] loaded: {path}")
+    else:
+        print(f"[config] not found, using defaults: {path}")
+    return cfg
 
-# 캡처 / 스트리밍
+
+_CFG = _load_autodrive_config()
+
+# ==================== 사용자 편집 영역 (config 로드) ====================
+
+MODEL_PATH = os.path.join(PROJECT_DIR, _CFG["model_path"])
+YOLO_WEIGHTS = os.path.join(PROJECT_DIR, _CFG["yolo_weights"])
+KWS_MODEL_PATH = os.path.join(PROJECT_DIR, _CFG["kws_model_path"])
+KWS_MODEL_TYPE = str(_CFG.get("kws_model_type", "softmax")).lower()
+
+LOOKAHEAD_IDX = int(_CFG["lookahead_idx"])
+DEFAULT_INTENT = str(_CFG["default_intent"])
+
+ROVER_PORT = str(_CFG["rover_port"])
+ROVER_BAUD = int(_CFG["rover_baud"])
+INVERT_CONTROLS = bool(_CFG["invert_controls"])
+
+CRUISE_SPEED = float(_CFG["cruise_speed"])
+STEER_KP = float(_CFG["steer_kp"])
+W_CAM0 = float(_CFG["w_cam0"])
+W_CAM1 = float(_CFG["w_cam1"])
+CAM0_X_OFFSET = float(_CFG["cam0_x_offset"])
+CAM1_X_OFFSET = float(_CFG["cam1_x_offset"])
+W_ASYMMETRY = float(_CFG["w_asymmetry"])
+W_ASYMMETRY_THRESHOLD = float(_CFG["w_asymmetry_threshold"])
+INFERENCE_FAIL_TIMEOUT_S = float(_CFG["inference_fail_timeout_s"])
+CONTROL_TIMEOUT_S = float(_CFG["control_timeout_s"])
+
+MAX_STEER = float(_CFG["max_steer"])
+MAX_SPEED = float(_CFG["max_speed"])
+WHEEL_MAX = float(_CFG["wheel_max"])
+CORNER_GAIN = float(_CFG["corner_gain"])
+PIVOT_SPEED = float(_CFG["pivot_speed"])
+PIVOT_DEADZONE = float(_CFG["pivot_deadzone"])
+STEER_TRIM = float(_CFG["steer_trim"])
+
+YOLO_VIZ_CAM1 = bool(_CFG["yolo_viz_cam1"])
+
+# ==================== 코드 상수 (config 미관리) ====================
+# 캡처 / 스트리밍 / 시각화 / 디버그 — 거의 변경 없는 항목.
+
 CAPTURE_WIDTH = 1280
 CAPTURE_HEIGHT = 720
 DOWNSAMPLE = 2
@@ -95,46 +162,6 @@ OUT_W = CAPTURE_WIDTH // DOWNSAMPLE   # 640
 OUT_H = CAPTURE_HEIGHT // DOWNSAMPLE  # 360
 JPEG_QUALITY = 70
 PORT = 8080
-
-# rover
-ROVER_PORT = "/dev/ttyUSB0"
-ROVER_BAUD = 115200
-INVERT_CONTROLS = True       # 카메라 후방 설치 → 시각 "앞" 이 rover 후진. steer 도 반전.
-
-# 자율 제어
-CRUISE_SPEED = 0.20         # 자율 시 전진 속도 (JS frame, INVERT 전)
-# err_norm [-1,+1] → steer 게인. 모델은 곡선에서 err 0.3~0.6 정도만 출력하므로
-# 게인을 키워 휠 차동을 충분히 만들어야 함. 너무 높으면 진동.
-# 0.8 (수동 가정) → 1.5 (자율 적정). 진동 발생 시 1.2 로 낮추기.
-STEER_KP = 1.5
-W_CAM0 = 1.0                 # cam0 (right) 단독 사용 — 양 카메라 예측 차이로 인한 진동 제거
-W_CAM1 = 0.0                 # cam1 (left)  무시 (모델 forward 입력으로는 계속 사용)
-# === 카메라 마운트 오프셋 보정 ===
-# cam0 은 rover 오른쪽에 마운트 → rover 중앙 정렬 시에도 도로 중심이 화면 왼쪽 (x<0)
-# cam1 은 rover 왼쪽 마운트 → 화면 오른쪽 (x>0)
-# 이 값을 빼면 "rover 중앙 = err 0" 가 됨.
-# 캘리브레이션: rover 를 직선 도로 중앙에 정확히 놓고 autodrive 안 누른 상태에서
-#   브라우저 status 의 auto_err 값을 읽고 그 값을 CAM0_X_OFFSET 에 입력.
-#   (LOOKAHEAD_IDX 바꾸면 다시 캘리브)
-CAM0_X_OFFSET = -0.07       # cam0 의 "rover 중앙" 위치 (LOOKAHEAD_IDX=1 에서 실측, 직선 도로 정중앙 기준)
-CAM1_X_OFFSET = 0.00        # cam1 의 "rover 중앙" 위치 (사용 안 하므로 0)
-# err 방향에 따른 비대칭 가중. threshold 부근 진동 시 휠 출력 점프 원인 → 비활성.
-W_ASYMMETRY = 0.0
-W_ASYMMETRY_THRESHOLD = 0.3
-INFERENCE_FAIL_TIMEOUT_S = 0.5   # 새 추론 없으면 자동 정지
-CONTROL_TIMEOUT_S = 0.5          # MANUAL: 브라우저 키 입력 끊기면 자동 0 (drive_web 과 동일)
-
-# 휠 출력 매핑 — drive_road_following_dual_web.py 와 완전 동일
-MAX_STEER = 1.0
-MAX_SPEED = 0.2
-# 코너링 강도. < 1.0 = 안쪽 휠도 같은 방향 (멈칫 현상 없음, 부드러운 코너)
-CORNER_GAIN = 1.0
-PIVOT_SPEED = 0.35
-PIVOT_DEADZONE = 0.05
-WHEEL_MAX = 0.35
-
-# 직진 편향 보정 (수동과 동일)
-STEER_TRIM = -0.08
 
 SEND_PERIOD_S = 0.05         # 20Hz rover 송신
 INFER_DEVICE = "cuda"        # "cuda" | "cpu"
@@ -417,13 +444,24 @@ class CameraWorker(threading.Thread):
 
 
 def load_model(device):
+    """MODEL_PATH 가 .pth 인 경우 같은 이름의 .engine 이 있으면 TRT 우선 사용."""
     from models.dual_road_path_model import (
         DualResNet18PathRegressor, TEST_TRANSFORMS, GUIDE_YS, ORIG_W,
     )
+    engine_path = os.path.splitext(MODEL_PATH)[0] + ".engine"
+    if os.path.exists(engine_path):
+        try:
+            from models.path_trt_inference import PathTrtModel
+            model = PathTrtModel(engine_path, device=str(device))
+            print(f"[path-model] TensorRT engine 사용: {engine_path}")
+            return model, TEST_TRANSFORMS, GUIDE_YS, ORIG_W
+        except Exception as e:
+            print(f"[path-model] TRT 로드 실패 ({e}) → PyTorch fallback")
     model = DualResNet18PathRegressor(pretrained=False, freeze_backbone=False)
     sd = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
     model.load_state_dict(sd)
     model.eval().to(device)
+    print(f"[path-model] PyTorch .pth 사용: {MODEL_PATH}")
     return model, TEST_TRANSFORMS, GUIDE_YS, ORIG_W
 
 
@@ -496,9 +534,11 @@ def draw_detections(frame, detections):
                 color = (0, 0, 255)
             elif d.traffic_color == "green":
                 color = (0, 220, 0)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
-        # 라벨 텍스트 — 클래스 + conf + (traffic 이면 색상)
-        label = f"{cls} {d.conf:.2f}"
+        thickness = 3 if getattr(d, "passed_size_gate", True) else 1
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
+        # 라벨 — 클래스 / conf / area_ratio (% 단위) / traffic 색상
+        area_pct = getattr(d, "area_ratio", 0.0) * 100.0
+        label = f"{cls} {d.conf:.2f} a={area_pct:.2f}%"
         if cls == "traffic" and d.traffic_color and d.traffic_color != "unknown":
             label += f" ({d.traffic_color})"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
@@ -518,6 +558,10 @@ class InferenceWorker(threading.Thread):
         self.sign_detector = sign_detector
         self._stop = False
         self.dead = False
+        # 직전 frame 의 raw steer — FSM yaw 보정용. baseline 차감 없이 원본 값.
+        # mount offset / 작은 정적 bias 는 FSM 의 YAW_STEER_THRESHOLD (≥ 0.20) 로 흡수.
+        # sustained yaw (지속 선회) 도 raw 값이라 detect 됨.
+        self._last_steer = 0.0
 
     def run(self):
         want_cuda = (INFER_DEVICE == "cuda") and torch.cuda.is_available()
@@ -556,22 +600,26 @@ class InferenceWorker(threading.Thread):
                 # ---- FSM tick (sign detection + 상태 전이) ----
                 pending = self.state.consume_pending_sign()
                 if pending != Sign.NONE:
-                    # 브라우저 수동 주입 시엔 NPC 채널 비움
+                    # 브라우저 수동 주입 시엔 NPC / sign_bbox 채널 비움
                     sign = pending
                     sign_area = 0.0
+                    sign_bbox = None
                     npc_area = 0.0
                     npc_bbox = None
                 else:
                     sign, _ = self.sign_detector.detect(f0, f1)
                     sign_area = self.sign_detector.last_sign_area_ratio
+                    sign_bbox = self.sign_detector.last_sign_bbox
                     npc_area = self.sign_detector.last_npc_area_ratio
                     npc_bbox = self.sign_detector.last_npc_bbox
                 self.fsm.tick(Perception(
                     detected_sign=sign,
                     sign_area_ratio=sign_area,
+                    sign_bbox=sign_bbox,
                     npc_area_ratio=npc_area,
                     npc_bbox=npc_bbox,
                     image_width=OUT_W, image_height=OUT_H,
+                    rover_steer_cmd=self._last_steer,
                 ))
                 fsm_state = self.fsm.state
                 fsm_intent, speed_factor = state_to_intent_speed(fsm_state)
@@ -606,6 +654,9 @@ class InferenceWorker(threading.Thread):
                 lookahead1 = pts1[LOOKAHEAD_IDX]
 
                 steer, err = predictions_to_steer(nx0_arr, nx1_arr, _STEER_CFG)
+                # 다음 frame 의 FSM yaw 보정용 — raw steer 그대로 (baseline 차감 X).
+                # sustained yaw 도 detect 가능. mount offset 은 FSM 임계로 흡수.
+                self._last_steer = steer
                 self.state.set_inference(
                     pts0, pts1, lookahead0, lookahead1, steer, err, infer_ms,
                 )
@@ -703,12 +754,18 @@ class ControlWorker(threading.Thread):
                 else:
                     mode = "AUTO"
                     steer = auto_steer
-                    speed = CRUISE_SPEED * self.state.get_fsm_speed_factor()
-                    if INVERT_CONTROLS:
-                        steer = -steer
-                        speed = -speed
-                    steer += STEER_TRIM
-                    L, R = compute_LR(steer, speed, _WHEEL_CFG)
+                    speed_factor = self.state.get_fsm_speed_factor()
+                    speed = CRUISE_SPEED * speed_factor
+                    if speed_factor == 0.0:
+                        # 정지 state (STOP_WAIT/RED_WAIT/ROUNDABOUT_ENTRY/NPC_YIELD):
+                        # compute_LR 의 pivot 모드 (steer != 0 → 제자리 회전) 우회.
+                        L, R = 0.0, 0.0
+                    else:
+                        if INVERT_CONTROLS:
+                            steer = -steer
+                            speed = -speed
+                        steer += STEER_TRIM
+                        L, R = compute_LR(steer, speed, _WHEEL_CFG)
             else:
                 # MANUAL 모드 — 브라우저 WASD 입력
                 m_steer, m_speed, last_m_time = self.state.manual_snapshot()
@@ -855,6 +912,10 @@ const STEER_DECAY = 0.5;
 const SPEED_DECAY = 0.85;
 const KEY_MAX_STEER = 1.0;
 const KEY_MAX_SPEED = 0.2;
+// A/D 단독 누름 시 강제되는 최소 전진 속도 (PIVOT_DEADZONE 보다 커야 차동 모드 진입)
+const TURN_MIN_SPEED = 0.10;
+// Q/E 피벗 시 steer 강제값
+const PIVOT_STEER_MAG = 1.0;
 let manualSteer = 0.0;
 let manualSpeed = 0.0;
 const keys = new Set();
@@ -865,6 +926,8 @@ function normalizeKey(e) {
     case 'KeyA': return 'a';
     case 'KeyS': return 's';
     case 'KeyD': return 'd';
+    case 'KeyQ': return 'q';   // CCW 피벗
+    case 'KeyE': return 'e';   // CW 피벗
   }
   return null;
 }
@@ -893,12 +956,26 @@ setInterval(() => {
     // AUTO 진입 시 manual 누적값 즉시 초기화
     manualSteer = 0; manualSpeed = 0;
   } else {
-    if (keys.has('w')) manualSpeed += KEY_STEP_SPEED;
-    else if (keys.has('s')) manualSpeed -= KEY_STEP_SPEED;
-    else manualSpeed *= SPEED_DECAY;
-    if (keys.has('a')) manualSteer -= KEY_STEP_STEER;
-    else if (keys.has('d')) manualSteer += KEY_STEP_STEER;
-    else manualSteer *= STEER_DECAY;
+    // Q/E 피벗 — speed=0 + 큰 steer 로 compute_LR 의 pivot 모드 진입.
+    if (keys.has('q')) {
+      manualSteer = -PIVOT_STEER_MAG;   // CCW
+      manualSpeed = 0;
+    } else if (keys.has('e')) {
+      manualSteer = +PIVOT_STEER_MAG;   // CW
+      manualSpeed = 0;
+    } else {
+      if (keys.has('w')) manualSpeed += KEY_STEP_SPEED;
+      else if (keys.has('s')) manualSpeed -= KEY_STEP_SPEED;
+      else manualSpeed *= SPEED_DECAY;
+      if (keys.has('a')) manualSteer -= KEY_STEP_STEER;
+      else if (keys.has('d')) manualSteer += KEY_STEP_STEER;
+      else manualSteer *= STEER_DECAY;
+
+      // A/D 단독 누름 시 자동 전진 — 피벗 모드 회피
+      if ((keys.has('a') || keys.has('d')) && !keys.has('w') && !keys.has('s')) {
+        if (manualSpeed < TURN_MIN_SPEED) manualSpeed = TURN_MIN_SPEED;
+      }
+    }
     manualSteer = clip(manualSteer, KEY_MAX_STEER);
     manualSpeed = clip(manualSpeed, KEY_MAX_SPEED);
   }
@@ -1071,8 +1148,10 @@ def main():
     global rover
     print("== Autodrive Road Following (dual, web) ==")
     print(f"모델: path-resnet18  | {MODEL_PATH}")
-    if not os.path.exists(MODEL_PATH):
-        print(f"[error] 모델 파일 없음: {MODEL_PATH}")
+    # .pth (PyTorch) 또는 .engine (TRT) 둘 중 하나라도 있으면 OK.
+    engine_path = os.path.splitext(MODEL_PATH)[0] + ".engine"
+    if not os.path.exists(MODEL_PATH) and not os.path.exists(engine_path):
+        print(f"[error] 모델 파일 없음: {MODEL_PATH} (.pth / .engine 둘 다 없음)")
         return
 
     print("카메라 워커 시작 (cam0, cam1) ...")
@@ -1096,9 +1175,15 @@ def main():
     print("rover serial 연결 시도 ...")
     rover = RoverSerial(ROVER_PORT, ROVER_BAUD)
 
-    print(f"FSM + SignDetector 초기화 (YOLO weights: {os.path.basename(YOLO_WEIGHTS)}) ...")
+    print(f"FSM + VoiceDetector 초기화 (KWS model: {os.path.basename(KWS_MODEL_PATH)}, "
+          f"type={KWS_MODEL_TYPE}) ...")
     fsm = DriveStateMachine(log=True)
-    sign_detector = SignDetector(weights=YOLO_WEIGHTS)
+    # sign_detector = SignDetector(weights=YOLO_WEIGHTS)
+    if KWS_MODEL_TYPE == "stream":
+        from perception.voice_detector_stream import VoiceDetectorStream
+        sign_detector = VoiceDetectorStream(KWS_MODEL_PATH, mic_device=0)
+    else:
+        sign_detector = VoiceDetector(KWS_MODEL_PATH, mic_device=0)
 
     print("inference 워커 시작 ...")
     infer_worker = InferenceWorker(state, fsm, sign_detector)
@@ -1109,7 +1194,7 @@ def main():
     ctrl_worker.start()
 
     print()
-    print(f"브라우저에서 접속:  http://192.168.0.42:{PORT}/")
+    print(f"브라우저에서 접속:  http://172.16.226.255:{PORT}/")
     print("브라우저에서 START AUTO 누르면 자율 주행 시작.")
     print("종료: Ctrl+C")
     print()

@@ -6,13 +6,13 @@ trackbar 로 RED_RANGES / GREEN_RANGE 를 조정하고, 결과를 ready-to-paste
 
 사용:
   # CSI 카메라 라이브 (신호등 비추면서 튜닝)
-  $ python3 project/tune_traffic_hsv.py --cam 0
+  $ python3 project/perception/tune_traffic_hsv.py --cam 0
 
   # 저장된 이미지로
-  $ python3 project/tune_traffic_hsv.py --image red_light.jpg
+  $ python3 project/perception/tune_traffic_hsv.py --image red_light.jpg
 
   # 라이브 도중 현재 프레임을 파일로 스냅
-  $ python3 project/tune_traffic_hsv.py --cam 0 --snap-key s
+  $ python3 project/perception/tune_traffic_hsv.py --cam 0 --snap-key s
     (창에서 'g' 누르면 snap_*.jpg 로 저장)
 
 키:

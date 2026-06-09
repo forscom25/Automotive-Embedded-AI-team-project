@@ -1,0 +1,26 @@
+{
+  "stage": 8,
+  "name": "stage8_dscnn",
+  "arch": "dscnn",
+  "optimizer": "adam",
+  "lr": 0.001,
+  "momentum": 0.9,
+  "weight_decay": 0.0001,
+  "batch_norm": true,
+  "dropout": 0.3,
+  "lr_schedule": "cosine",
+  "augment": true,
+  "channels": [
+    32,
+    64,
+    128
+  ],
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "epochs": 50,
+  "batch_size": 32,
+  "num_workers": 2
+}

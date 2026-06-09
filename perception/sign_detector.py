@@ -186,6 +186,7 @@ class SignDetector:
         self._sticky_count = 0
         self.last_detections: List[Detection] = []
         self.last_sign_area_ratio: float = 0.0
+        self.last_sign_bbox: Optional[Tuple[float, float, float, float]] = None
         self.last_npc_bbox: Optional[Tuple[float, float, float, float]] = None
         self.last_npc_area_ratio: float = 0.0
         self._model = None
@@ -282,6 +283,7 @@ class SignDetector:
         top_sign = Sign.NONE
         top_conf = 0.0
         top_area = 0.0
+        top_bbox: Optional[Tuple[float, float, float, float]] = None
         for d in detections:
             if d.sign == Sign.NONE or not d.passed_size_gate:
                 continue
@@ -289,6 +291,7 @@ class SignDetector:
                 top_sign = d.sign
                 top_conf = d.conf
                 top_area = d.area_ratio
+                top_bbox = d.bbox
 
         # ---- sticky 필터
         if top_sign == self._sticky_sign:
@@ -299,6 +302,8 @@ class SignDetector:
 
         if self._sticky_count >= self.sticky_frames and top_sign != Sign.NONE:
             self.last_sign_area_ratio = top_area
+            self.last_sign_bbox = top_bbox
             return top_sign, top_conf
         self.last_sign_area_ratio = 0.0
+        self.last_sign_bbox = None
         return Sign.NONE, 0.0

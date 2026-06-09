@@ -1,0 +1,30 @@
+{
+  "_comment": "KWS 명령어 → Sign enum 매핑. background 는 무음/잡음.",
+  "labels": [
+    "stop",
+    "left",
+    "right",
+    "pedestrian",
+    "red",
+    "green",
+    "background"
+  ],
+  "label_to_sign": {
+    "stop":       "STOP",
+    "left":       "TURN_LEFT",
+    "right":      "TURN_RIGHT",
+    "pedestrian": "PEDESTRIAN",
+    "red":        "TRAFFIC_RED",
+    "green":      "TRAFFIC_GREEN",
+    "background": "NONE"
+  },
+  "korean_prompt": {
+    "stop":       "정지",
+    "left":       "좌회전",
+    "right":      "우회전",
+    "pedestrian": "보행자",
+    "red":        "빨간불",
+    "green":      "초록불",
+    "background": "(무음 / 손뼉 / 모터 소리 / 다른 말)"
+  }
+}

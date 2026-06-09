@@ -16,16 +16,25 @@ Task 매핑:
   Task4  회전교차로 NPC      -> npc_area_ratio (Sign 아님, 별도 채널).
                                 turn_right 진입 시에만 yield (turn_left 무시).
 
-회전교차로 시퀀스 (좌/우 공통 ENTRY — 안전상 진입 직전 무조건 정지):
-  우회전:  S → ROUNDABOUT_ENTRY(NPC peak 추적, 최소 1.5s) → ROUNDABOUT_RIGHT(R) → S
-  좌회전:  S → ROUNDABOUT_ENTRY(NPC 무시, 1.5s 정지)      → ROUNDABOUT_LEFT(L)  → S
+회전교차로 시퀀스 (좌/우 공통 ENTRY — 표지로 출구 방향 lock):
+  우회전:  S → ROUNDABOUT_ENTRY(NPC v2, 최소 1.5s) → ROUNDABOUT_RIGHT(R) → S
+  좌회전:  S → ROUNDABOUT_ENTRY(NPC 무시, 1.5s 정지) → LEFT_ENTER → LEFT_LOOP → LEFT_EXIT → S
 
-NPC peak detection (우회전 ENTRY 안에서만):
-  ROUNDABOUT_ENTRY 중 NPC area_ratio 시계열 추적.
-  - max 보다 일정 비율 이하로 줄어듦 (K프레임 연속) → NPC 멀어짐 → release
-  - NPC 가 K프레임 연속 미검출 → 시야 밖 → release
-  - safety timeout (ENTRY_MAX_WAIT_S) → 강제 release
-  - 단 MIN_ENTRY_OBSERVE_S 이전엔 무조건 정지 (관측 시간 확보)
+NPC release (우회전 ENTRY 안에서만) — 절대 크기 + cx 위치 2가지:
+  WAIT 조건:
+    1) area > HARD_DANGER (0.04) — 너무 가까이
+    2) cx_norm < LEFT_CX (0.4)   — 9시 위치 (곧 내 앞 막음)
+  RELEASE: 위 둘 다 미해당.
+
+  YOLO dropout 대응:
+    - 검출됨 매 프레임: area/cx 메모리에 저장
+    - 단기 미검출 (< LOST_FRAMES): 메모리 값으로 판단 (false negative 방어)
+    - 장기 미검출 (≥ LOST_FRAMES): 실제 시야 밖 → 메모리 초기화 + RELEASE
+
+기타:
+  - NPC K프레임 연속 미검출 → 시야 밖 → release
+  - MIN_ENTRY_OBSERVE_S 이전엔 무조건 정지 (관측 시간 확보)
+  - 무한 대기 방지용 timeout 은 의도적으로 제거. NPC 가 계속 위험 영역이면 계속 대기.
 """
 
 from __future__ import annotations
@@ -55,18 +64,30 @@ __all__ = [
 
 _DEFAULTS: Dict[str, float] = {
     "stop_duration_s": 3.0,
-    "roundabout_right_t": 4.0,
+    "roundabout_right_t": 4.5,
     "roundabout_left_enter_t": 2.5,
     "roundabout_left_loop_t": 6.0,
     "roundabout_left_exit_t": 2.5,
     "min_entry_observe_s": 1.5,
-    "entry_max_wait_s": 5.0,
     "ped_clear_ticks": 15,
     "stop_cooldown_s": 5.0,
     "roundabout_cooldown_s": 2.0,
-    "npc_drop_ratio": 0.7,
-    "npc_drop_frames": 5,
+    # NPC release v2 (옵션 A — trend + 0.03/0.04 두 단계 + cx 위치)
+    "npc_danger_area_ratio": 0.03,
+    "npc_hard_danger_area_ratio": 0.04,
+    "npc_trend_window": 6,
     "npc_lost_frames": 5,
+    "npc_left_cx_threshold": 0.4,
+    "npc_right_cx_threshold": 0.6,
+    # Roundabout sign 위치별 분기 (center 모드 / side 모드).
+    # center band: 표지판 cx 가 이 영역이면 confirmed 즉시 ENTRY.
+    # 그 밖이면 side 모드 — 사라짐 N프레임 후 ENTRY.
+    "roundabout_sign_center_lo": 0.35,
+    "roundabout_sign_center_hi": 0.65,
+    "roundabout_sign_lost_frames": 5,
+    # Raw steer 로 곡선/직선 binary 구분. 곡선 중에는 cx 무시하고 side 강제.
+    # (cx 보정 식 gain*steer 은 사용 X.)
+    "yaw_steer_threshold": 0.40,
 }
 
 DEFAULT_CONFIG_PATH = os.path.join(
@@ -134,6 +155,11 @@ class Perception:
     # NPC — turn_right 진입 yield 용. area_ratio = 박스면적 / 프레임면적.
     npc_bbox: Optional[Tuple[float, float, float, float]] = None
     npc_area_ratio: float = 0.0
+    # Yaw proxy — 직전 frame 의 raw P controller steer 출력 (시각 frame, INVERT 미적용).
+    # 회전교차로 표지의 cx 분류 보정 (center/side) — 로버 선회 중일 때 표지가
+    # 시야 중앙으로 매핑되는 false-center 방어. baseline 차감 없는 raw 값 사용.
+    # 0 = 직진. mount offset 정도는 YAW_STEER_THRESHOLD 로 흡수.
+    rover_steer_cmd: float = 0.0
 
 
 # ============================================================
@@ -162,16 +188,24 @@ class DriveStateMachine:
         self.ROUNDABOUT_LEFT_LOOP_T = float(cfg["roundabout_left_loop_t"])
         self.ROUNDABOUT_LEFT_EXIT_T = float(cfg["roundabout_left_exit_t"])
         self.MIN_ENTRY_OBSERVE_S = float(cfg["min_entry_observe_s"])
-        self.ENTRY_MAX_WAIT_S = float(cfg["entry_max_wait_s"])
         # ---- 보행자 서행 ----
         self.PED_CLEAR_TICKS = int(cfg["ped_clear_ticks"])
         # ---- Cooldown ----
         self.STOP_COOLDOWN_S = float(cfg["stop_cooldown_s"])
         self.ROUNDABOUT_COOLDOWN_S = float(cfg["roundabout_cooldown_s"])
-        # ---- NPC peak detection ----
-        self.NPC_DROP_RATIO = float(cfg["npc_drop_ratio"])
-        self.NPC_DROP_FRAMES = int(cfg["npc_drop_frames"])
-        self.NPC_LOST_FRAMES = int(cfg["npc_lost_frames"])
+        # ---- NPC release (절대 크기 HARD + cx 좌측 임계만) ----
+        self.NPC_HARD_DANGER_AREA = float(cfg["npc_hard_danger_area_ratio"])
+        self.NPC_LEFT_CX = float(cfg["npc_left_cx_threshold"])
+        # 미사용이지만 config 호환성 위해 로드만 (필요 시 다시 사용)
+        self.NPC_DANGER_AREA = float(cfg.get("npc_danger_area_ratio", 0.025))
+        self.NPC_RIGHT_CX = float(cfg.get("npc_right_cx_threshold", 0.6))
+        self.NPC_TREND_WINDOW = int(cfg.get("npc_trend_window", 6))
+        self.NPC_LOST_FRAMES = int(cfg.get("npc_lost_frames", 5))
+        # ---- Roundabout sign 위치별 분기 ----
+        self.SIGN_CENTER_LO = float(cfg["roundabout_sign_center_lo"])
+        self.SIGN_CENTER_HI = float(cfg["roundabout_sign_center_hi"])
+        self.SIGN_LOST_FRAMES = int(cfg["roundabout_sign_lost_frames"])
+        self.YAW_STEER_THRESHOLD = float(cfg.get("yaw_steer_threshold", 0.40))
 
         self.state = DriveState.LANE_FOLLOWING
         self.state_entered_t = time.monotonic()
@@ -182,10 +216,14 @@ class DriveStateMachine:
         self._exit_dir: Optional[Sign] = None
         # 이벤트별 cooldown until time (monotonic)
         self._cooldown: dict = {}
-        # NPC peak tracking (ROUNDABOUT_ENTRY 안에서 사용)
-        self._npc_max_area: float = 0.0
-        self._npc_drop_count: int = 0
+        # NPC release — 마지막 검출값 기억 (YOLO dropout 대응) + lost 카운터
+        self._last_npc_area: float = 0.0
+        self._last_npc_cx: float = 0.5
         self._npc_lost_count: int = 0
+        # Side 표지판 사라짐 추적 — LANE_FOLLOWING 안에서만 활성
+        self._pending_exit_dir: Optional[Sign] = None
+        self._pending_lost: int = 0
+        self._pending_first_t: float = 0.0
 
     def _enter(self, new_state: DriveState):
         if new_state == self.state:
@@ -194,10 +232,10 @@ class DriveStateMachine:
             print(f"[FSM] {self.state.name} -> {new_state.name}")
         self.state = new_state
         self.state_entered_t = time.monotonic()
-        # ROUNDABOUT_ENTRY 진입 시 NPC tracking 리셋
+        # ROUNDABOUT_ENTRY 진입 시 NPC 메모리 리셋 (이전 회전교차로 잔상 방지)
         if new_state == DriveState.ROUNDABOUT_ENTRY:
-            self._npc_max_area = 0.0
-            self._npc_drop_count = 0
+            self._last_npc_area = 0.0
+            self._last_npc_cx = 0.5
             self._npc_lost_count = 0
 
     @property
@@ -210,30 +248,60 @@ class DriveStateMachine:
     def _set_cooldown(self, sign: Sign, duration: float):
         self._cooldown[sign] = time.monotonic() + duration
 
-    def _update_npc_peak(self, npc_area: float):
-        """NPC area_ratio 시계열 갱신 (ROUNDABOUT_ENTRY 안)."""
-        if npc_area > 0.0:
-            if npc_area > self._npc_max_area:
-                self._npc_max_area = npc_area
-            self._npc_lost_count = 0
-            # max 의 일정 비율 이하로 떨어지면 drop_count 증가
-            if (self._npc_max_area > 0.0 and
-                npc_area < self._npc_max_area * self.NPC_DROP_RATIO):
-                self._npc_drop_count += 1
-            else:
-                self._npc_drop_count = 0
-        else:
-            # NPC 미검출 — lost_count 증가, drop_count 리셋 (값을 모름)
-            self._npc_lost_count += 1
-            self._npc_drop_count = 0
+    @staticmethod
+    def _sign_cx_norm(p: Perception) -> Optional[float]:
+        """Perception.sign_bbox → 정규화된 cx (0=좌, 1=우). bbox 없으면 None."""
+        if p.sign_bbox is None or p.image_width <= 0:
+            return None
+        x1, _, x2, _ = p.sign_bbox
+        return 0.5 * (float(x1) + float(x2)) / float(p.image_width)
 
-    def _npc_should_release(self) -> bool:
-        """NPC peak 후 멀어지거나 시야 밖이면 release True."""
-        if self._npc_lost_count >= self.NPC_LOST_FRAMES:
-            return True
-        if self._npc_drop_count >= self.NPC_DROP_FRAMES:
-            return True
-        return False
+    def _reset_pending(self):
+        self._pending_exit_dir = None
+        self._pending_lost = 0
+        self._pending_first_t = 0.0
+
+    def _npc_v2_should_release(self, p: Perception) -> bool:
+        """NPC release — 절대 크기 (area_ratio) + cx 위치 2가지.
+
+        YOLO dropout 대응:
+          - 검출됨: area/cx 갱신, lost_count 리셋
+          - 미검출 (lost < LOST_FRAMES): 마지막 값으로 판단 (단기 dropout 무시)
+          - 미검출 (lost >= LOST_FRAMES): 시야 밖으로 간주 → RELEASE
+
+        WAIT 조건 (둘 중 하나라도 해당):
+          1) area > NPC_HARD_DANGER_AREA (너무 가까이)
+          2) cx_norm < NPC_LEFT_CX (9시 위치, 곧 내 앞을 막을 위치)
+        """
+        # ---- 검출 갱신 / 메모리 사용 분기 ----
+        if p.npc_area_ratio > 0.0:
+            # 신규 검출 — 메모리 갱신
+            area = float(p.npc_area_ratio)
+            if p.npc_bbox is not None and p.image_width > 0:
+                cx_norm = 0.5 * (p.npc_bbox[0] + p.npc_bbox[2]) / float(p.image_width)
+            else:
+                cx_norm = 0.5
+            self._last_npc_area = area
+            self._last_npc_cx = cx_norm
+            self._npc_lost_count = 0
+        else:
+            # 미검출 — lost 카운트 증가
+            self._npc_lost_count += 1
+            if self._npc_lost_count >= self.NPC_LOST_FRAMES:
+                # 충분히 오래 안 보임 → 시야 밖, 메모리 무효화 + RELEASE
+                self._last_npc_area = 0.0
+                self._last_npc_cx = 0.5
+                return True
+            # 단기 dropout — 마지막 본 값으로 판단
+            area = self._last_npc_area
+            cx_norm = self._last_npc_cx
+
+        # ---- 결정 (area + cx) ----
+        if area > self.NPC_HARD_DANGER_AREA:
+            return False  # 너무 가까이 → WAIT
+        if cx_norm < self.NPC_LEFT_CX:
+            return False  # 좌측 (9시) → WAIT
+        return True
 
     def _maybe_transition(self, p: Perception):
         sign = p.detected_sign
@@ -242,19 +310,73 @@ class DriveStateMachine:
         # ---- LANE_FOLLOWING: 모든 표지판 진입점 ----
         if st == DriveState.LANE_FOLLOWING:
             if sign == Sign.STOP and not self._in_cooldown(Sign.STOP):
+                self._reset_pending()
                 self._enter(DriveState.STOP_WAIT)
-            elif sign == Sign.TRAFFIC_RED:
+                return
+            if sign == Sign.TRAFFIC_RED:
+                self._reset_pending()
                 self._enter(DriveState.RED_WAIT)
-            elif sign == Sign.PEDESTRIAN:
+                return
+            if sign == Sign.PEDESTRIAN:
+                self._reset_pending()
                 self._no_ped_ticks = 0
                 self._enter(DriveState.SLOW_FOLLOWING)
-            elif sign in (Sign.TURN_LEFT, Sign.TURN_RIGHT) \
-                    and not self._in_cooldown(sign):
-                # 좌/우 둘 다 ENTRY 거침 (진입 직전 최소 정지 — 안전 최우선).
-                # 우회전: ENTRY 안에서 NPC peak detection.
-                # 좌회전: NPC 무시, MIN_ENTRY_OBSERVE_S 만 정지 후 LEFT_ENTER.
-                self._exit_dir = sign
-                self._enter(DriveState.ROUNDABOUT_ENTRY)
+                return
+
+            # ---- TURN_LEFT / TURN_RIGHT: 모드는 첫 검출 시점에 lock ----
+            # 차량이 lane following 으로 90° 꺾는 도중 sign 이 시야 안에서
+            # 중앙으로 휩쓸려 와도 mode 유지 (side 모드 → center 로 upgrade X).
+            is_turn = (sign in (Sign.TURN_LEFT, Sign.TURN_RIGHT)
+                       and not self._in_cooldown(sign))
+
+            # side 모드 lock 중: cx 무시. 같은 sign 보이면 lost 리셋,
+            # 그 외 (다른 sign / NONE) 는 lost++.
+            if self._pending_exit_dir is not None:
+                if is_turn and sign == self._pending_exit_dir:
+                    self._pending_lost = 0
+                    return
+                self._pending_lost += 1
+                if self._pending_lost >= self.SIGN_LOST_FRAMES:
+                    exit_dir = self._pending_exit_dir
+                    elapsed_track = time.monotonic() - self._pending_first_t
+                    if self.log:
+                        print(f"[FSM] side {exit_dir.name} disappeared after "
+                              f"{elapsed_track:.2f}s -> ROUNDABOUT_ENTRY")
+                    self._reset_pending()
+                    self._exit_dir = exit_dir
+                    self._enter(DriveState.ROUNDABOUT_ENTRY)
+                return
+
+            # 첫 검출 (pending 비어있음) — cx 기반 center/side + 곡선 중엔 side 강제
+            if is_turn:
+                cx_norm = self._sign_cx_norm(p)
+                cx_in_band = (
+                    cx_norm is None
+                    or self.SIGN_CENTER_LO <= cx_norm <= self.SIGN_CENTER_HI
+                )
+                # raw steer 로 곡선/직선 binary 판별. 곡선 중이면 cx 신뢰 X → side 강제.
+                yaw = p.rover_steer_cmd
+                in_curve = abs(yaw) > self.YAW_STEER_THRESHOLD
+                in_center = cx_in_band and not in_curve
+                if in_center:
+                    if self.log:
+                        cx_str = "n/a" if cx_norm is None else f"{cx_norm:.2f}"
+                        print(f"[FSM] center {sign.name} cx={cx_str} "
+                              f"area={p.sign_area_ratio:.4f} "
+                              f"steer={yaw:+.2f} (straight) -> ROUNDABOUT_ENTRY")
+                    self._exit_dir = sign
+                    self._enter(DriveState.ROUNDABOUT_ENTRY)
+                    return
+                self._pending_exit_dir = sign
+                self._pending_first_t = time.monotonic()
+                self._pending_lost = 0
+                if self.log:
+                    why = ("curve→side" if cx_in_band and in_curve
+                           else "cx-edge→side")
+                    print(f"[FSM] side {sign.name} tracking start "
+                          f"cx={cx_norm:.2f} "
+                          f"area={p.sign_area_ratio:.4f} "
+                          f"steer={yaw:+.2f} ({why})")
             return
 
         # ---- SLOW_FOLLOWING: 보행자 표지판 사라질 때까지 ----
@@ -293,14 +415,11 @@ class DriveStateMachine:
                 if self.elapsed >= self.MIN_ENTRY_OBSERVE_S:
                     self._enter(DriveState.ROUNDABOUT_LEFT_ENTER)
                 return
-            # 우회전: NPC peak 추적 + 최소 관측 시간 보장 + timeout 안전망.
-            self._update_npc_peak(p.npc_area_ratio)
+            # 우회전: NPC v2 평가 + 최소 관측 시간 보장.
+            # 매 tick history 누적 (release 판단과 무관).
+            should_release = self._npc_v2_should_release(p)
             if self.elapsed < self.MIN_ENTRY_OBSERVE_S:
                 return
-            should_release = (
-                self._npc_should_release()
-                or self.elapsed >= self.ENTRY_MAX_WAIT_S
-            )
             if should_release:
                 self._enter(DriveState.ROUNDABOUT_RIGHT)
             return
@@ -348,7 +467,7 @@ def state_to_intent_speed(state: DriveState) -> Tuple[str, float]:
     if state == DriveState.LANE_FOLLOWING:
         return ("S", 1.0)
     if state == DriveState.SLOW_FOLLOWING:
-        return ("S", 0.7)
+        return ("S", 0.65)
     if state == DriveState.STOP_WAIT:
         return ("S", 0.0)
     if state == DriveState.RED_WAIT:

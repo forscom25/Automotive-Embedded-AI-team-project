@@ -1,22 +1,19 @@
 {
-  "_comment": "DriveStateMachine 튜닝값. 시간상수/cooldown/NPC peak/PED clear. 트랙에서 실측 후 조정.",
+  "_comment": "DriveStateMachine 튜닝값. 시간상수/cooldown/NPC v2 release/PED clear. 트랙에서 실측 후 조정.",
 
   "stop_duration_s": 3.0,
   "_stop_comment": "STOP 표지판 정지 시간",
 
-  "roundabout_right_t": 4.0,
+  "roundabout_right_t": 6.0,
   "_rr_comment": "우회전 회전교차로 open-loop 시간 (3시 방향 탈출까지)",
 
   "roundabout_left_enter_t": 2.5,
-  "roundabout_left_loop_t":  6.0,
-  "roundabout_left_exit_t":  2.5,
+  "roundabout_left_loop_t":  5.5,
+  "roundabout_left_exit_t":  3.0,
   "_rl_comment": "좌회전 회전교차로 3 phase: ENTER(R) -> LOOP(L, ~270°) -> EXIT(R)",
 
   "min_entry_observe_s": 1.5,
   "_min_obs_comment": "ROUNDABOUT_ENTRY 최소 정지 시간 (좌/우 공통)",
-
-  "entry_max_wait_s": 5.0,
-  "_max_wait_comment": "ROUNDABOUT_ENTRY 안전망 timeout (우회전 한정)",
 
   "ped_clear_ticks": 15,
   "_ped_comment": "보행자 표지판 미감지가 N tick 누적되면 cruise 복귀",
@@ -25,8 +22,29 @@
   "roundabout_cooldown_s": 2.0,
   "_cd_comment": "이벤트별 cooldown — 같은 표지판 재트리거 방어 (잔상 detection 무시)",
 
-  "npc_drop_ratio":  0.7,
-  "npc_drop_frames": 5,
-  "npc_lost_frames": 5,
-  "_npc_comment": "ROUNDABOUT_ENTRY NPC peak detection. current < max*drop_ratio 가 K프레임 연속이면 release. 미검출 K프레임도 release."
+  "npc_danger_area_ratio": 0.025,
+  "_npc_danger_comment": "soft danger 임계 (회전교차로 90도 위치 ≈ 0.03). 이 값 초과 + 강한 감소 (-10%/window) 시 release.",
+
+  "npc_hard_danger_area_ratio": 0.04,
+  "_npc_hard_comment": "hard danger 임계. 이 값 초과 시 trend / cx 무시하고 무조건 WAIT (escape 없음). NPC 가 더 가까이 = 절대 출발 X.",
+
+  "npc_trend_window": 6,
+  "_npc_trend_comment": "area/cx 시계열 buffer 크기. 최근 절반 평균 vs 이전 절반 평균으로 trend 계산.",
+
+  "npc_lost_frames": 15,
+  "_npc_lost_comment": "NPC 가 N 프레임 연속 미검출 시 release (시야 밖, 지나갔음).",
+
+  "npc_left_cx_threshold": 0.4,
+  "npc_right_cx_threshold": 0.6,
+  "_npc_cx_comment": "cx 정규화 (0=좌측, 1=우측). < left = 9시 위치 (곧 내 앞 막음, 위험). > right = 3시 위치 (출구로 빠지는 중, 안전).",
+
+  "roundabout_sign_center_lo": 0.45,
+  "roundabout_sign_center_hi": 0.55,
+  "_round_sign_band_comment": "TURN_LEFT/RIGHT 표지판 cx_norm 이 이 영역 안이면 'center' 모드 → confirmed 즉시 ROUNDABOUT_ENTRY. 밖이면 'side' 모드 → 사라짐 트리거 대기. bbox 없을 때(브라우저 sign inject)도 center 폴백.",
+
+  "roundabout_sign_lost_frames": 15,
+  "_round_sign_lost_comment": "side 모드에서 sign 이 N tick 연속 미검출되면 진입로 도달로 판단 → ROUNDABOUT_ENTRY. NPC_LOST_FRAMES 와 동일 정책 (30fps ≈ 0.17s).",
+
+  "yaw_steer_threshold": 0.40,
+  "_yaw_thresh_comment": "raw |steer| 가 이 값 초과 시 로버 곡선 주행 중으로 판단. center/side 분류 시: cx 가 중앙이어도 곡선 중이면 center 인정 거부 → side. 직진 중에만 cx 신뢰. 보정 식 (gain*steer) 은 사용 X — 단순 곡선/직선 binary 구분."
 }

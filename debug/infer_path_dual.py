@@ -42,7 +42,7 @@ from PIL import Image
 # ==================== 사용자 편집 영역 ====================
 
 # 학습된 가중치
-MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "road_following_path_resnet18_model.pth")
+MODEL_PATH = os.path.join(PROJECT_DIR, "weights", "rover_model_trained_0522_ver3.pth")
 
 # 모드: "single" 또는 "compare"
 INTENT_MODE = "compare"
