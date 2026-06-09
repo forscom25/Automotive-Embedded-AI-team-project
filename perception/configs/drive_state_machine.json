@@ -15,8 +15,8 @@
   "min_entry_observe_s": 1.5,
   "_min_obs_comment": "ROUNDABOUT_ENTRY 최소 정지 시간 (좌/우 공통)",
 
-  "ped_clear_ticks": 15,
-  "_ped_comment": "보행자 표지판 미감지가 N tick 누적되면 cruise 복귀",
+  "slow_duration_s": 4.0,
+  "_ped_comment": "보행자(서행) 명령 후 서행 유지 시간(초). 음성 1회성 이벤트라 presence 대신 타이머로 종료 — N초 뒤 자동 cruise 복귀. 서행 중 '서행' 재발화 시 타이머 갱신(연장).",
 
   "stop_cooldown_s": 5.0,
   "roundabout_cooldown_s": 2.0,

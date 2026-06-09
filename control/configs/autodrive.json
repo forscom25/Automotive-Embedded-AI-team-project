@@ -3,10 +3,10 @@
 
   "model_path": "weights/rover_model_trained_0522_ver3.pth",
   "yolo_weights": "weights/best.engine",
-  "kws_model_path": "weights/kws_legacy_cv_final.pth",
-  "kws_model_type": "softmax",
+  "kws_model_path": "weights/kws_stream_deploy.pth",
+  "kws_model_type": "stream",
   "_paths_comment": "PROJECT_DIR 기준 상대경로. 모델 변경 시 이 줄만 수정.",
-  "_kws_comment": "kws_model_type: softmax(kws_legacy_* clipping) | stream(kws_stream_deploy). ★type=stream 으로 바꾸면 kws_model_path 도 weights/kws_stream_deploy.pth 로 함께 변경해야 함(안 그러면 로드 실패→stub).",
+  "_kws_comment": "kws_model_type: stream(kws_stream_deploy, perception.voice_detector_stream StreamingKWSDetector 어댑터) | softmax(kws_legacy_* clipping). ★type 변경 시 kws_model_path 도 함께 맞춰야 함(안 그러면 로드 실패→stub).",
 
   "lookahead_idx": 4,
   "_la_comment": "0=y180(가장 멀리), 1=y210, 2=y240, 3=y270, 4=y300(가장 가까이). 멀수록 anticipatory.",

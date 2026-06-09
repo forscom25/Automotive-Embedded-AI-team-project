@@ -69,7 +69,7 @@ _DEFAULTS: Dict[str, float] = {
     "roundabout_left_loop_t": 6.0,
     "roundabout_left_exit_t": 2.5,
     "min_entry_observe_s": 1.5,
-    "ped_clear_ticks": 15,
+    "slow_duration_s": 4.0,
     "stop_cooldown_s": 5.0,
     "roundabout_cooldown_s": 2.0,
     # NPC release v2 (옵션 A — trend + 0.03/0.04 두 단계 + cx 위치)
@@ -188,8 +188,8 @@ class DriveStateMachine:
         self.ROUNDABOUT_LEFT_LOOP_T = float(cfg["roundabout_left_loop_t"])
         self.ROUNDABOUT_LEFT_EXIT_T = float(cfg["roundabout_left_exit_t"])
         self.MIN_ENTRY_OBSERVE_S = float(cfg["min_entry_observe_s"])
-        # ---- 보행자 서행 ----
-        self.PED_CLEAR_TICKS = int(cfg["ped_clear_ticks"])
+        # ---- 보행자 서행 (음성 1회성 이벤트 → 타이머로 N초 서행 후 자동 복귀) ----
+        self.SLOW_DURATION_S = float(cfg["slow_duration_s"])
         # ---- Cooldown ----
         self.STOP_COOLDOWN_S = float(cfg["stop_cooldown_s"])
         self.ROUNDABOUT_COOLDOWN_S = float(cfg["roundabout_cooldown_s"])
@@ -210,8 +210,6 @@ class DriveStateMachine:
         self.state = DriveState.LANE_FOLLOWING
         self.state_entered_t = time.monotonic()
         self.log = log
-        # 보행자 서행 — 표지판 미감지 누적 카운터
-        self._no_ped_ticks = 0
         # 회전교차로 진입 시 lock 된 출구 방향 (Sign.TURN_LEFT / TURN_RIGHT)
         self._exit_dir: Optional[Sign] = None
         # 이벤트별 cooldown until time (monotonic)
@@ -319,7 +317,6 @@ class DriveStateMachine:
                 return
             if sign == Sign.PEDESTRIAN:
                 self._reset_pending()
-                self._no_ped_ticks = 0
                 self._enter(DriveState.SLOW_FOLLOWING)
                 return
 
@@ -379,7 +376,10 @@ class DriveStateMachine:
                           f"steer={yaw:+.2f} ({why})")
             return
 
-        # ---- SLOW_FOLLOWING: 보행자 표지판 사라질 때까지 ----
+        # ---- SLOW_FOLLOWING: 보행자 명령 후 N초 서행 → 자동 복귀 ----
+        # 음성 명령은 1회성 이벤트(매 틱 presence 아님)라 presence 기반 종료는
+        # 진입 직후 바로 풀려버린다. STOP_WAIT 처럼 타이머로 종료한다
+        # ("한 번 외침 → N초 서행 → 자동 복귀"). 결정론적·시연 안정.
         if st == DriveState.SLOW_FOLLOWING:
             if sign == Sign.STOP and not self._in_cooldown(Sign.STOP):
                 self._enter(DriveState.STOP_WAIT)
@@ -388,11 +388,10 @@ class DriveStateMachine:
                 self._enter(DriveState.RED_WAIT)
                 return
             if sign == Sign.PEDESTRIAN:
-                self._no_ped_ticks = 0
-            else:
-                self._no_ped_ticks += 1
-                if self._no_ped_ticks >= self.PED_CLEAR_TICKS:
-                    self._enter(DriveState.LANE_FOLLOWING)
+                # 서행 중 재발화 → 타이머 갱신(서행 연장)
+                self.state_entered_t = time.monotonic()
+            elif self.elapsed >= self.SLOW_DURATION_S:
+                self._enter(DriveState.LANE_FOLLOWING)
             return
 
         # ---- STOP_WAIT: 3초 정지 후 cruise + cooldown ----

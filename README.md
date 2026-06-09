@@ -3,7 +3,7 @@
 한양대학교 ECL3003 임베디드 AI 팀 프로젝트.
 Jetson Orin Nano 기반 자율주행 로버로 4개 트랙 task 를 수행한다.
 
-## 트랙 Task (각 5점, 총 20점)
+## 중간 프로젝트 — 트랙 Task (각 5점, 총 20점)
 
 | Task | 내용 | 인지 방식 |
 |---|---|---|
@@ -75,3 +75,55 @@ python3 debug/debug_wheel_stall.py           # 휠 stall 임계 측정
 - Jetson Orin Nano
 - CSI 카메라 2 대 (cam0 우, cam1 좌)
 - WaveShare General Driver Board (시리얼 `/dev/ttyUSB0`, 115200 baud, `{"T":1,"L":..,"R":..}` 프로토콜)
+
+---
+
+# 기말 프로젝트 — 음성 명령(KWS) 인지
+
+중간 프로젝트의 **YOLO 표지 검출을 실시간 음성 명령(KWS, streaming)** 으로 대체한다.
+운전자가 명령어를 발화하면 `StreamingKWS`(causal DS-TCN) 검출기가 발화 종료 순간 1개의
+Sign 이벤트로 변환해 **기존과 동일한 FSM(Sign 채널)** 에 주입한다. 주행/제어 로직은 그대로
+재사용하고 인지 입력만 비전 → 음성으로 교체. Task 4 NPC 차량 회피만 비전 채널(YOLO `car`) 유지.
+
+## 구성
+
+```
+project/
+├── kws_stream/      streaming KWS 런타임 (배포/시연)
+│   ├── model_kws.py        StreamingKWS (causal DS-TCN)
+│   ├── audio_features.py   log-mel + 고정 CMVN
+│   ├── voice_detector.py   StreamingKWSDetector (envelope + threshold 검출)
+│   ├── record_voice.py     명령 음성 수집 (데이터 보강)
+│   └── configs/            labels / thresholds / stream(hyperparam)
+├── kws/             KWS ablation 연구 (Stage 0~9) + clipping 학습 (보존용)
+└── perception/
+    └── voice_detector_stream.py   autodrive 통합 어댑터 (SignDetector drop-in)
+```
+
+## 동작
+
+- **autodrive 연동**: config `kws_model_type` 로 전환.
+  `stream`(배포, `weights/kws_stream_deploy.pth`) | `softmax`(legacy clipping).
+  `control/configs/autodrive*.json` 한 줄만 바꾸면 됨.
+- **보행자 서행**: 음성은 1회성 이벤트라 FSM `SLOW_FOLLOWING` 종료를 presence 가 아닌
+  **타이머**(`slow_duration_s`, 기본 4.0s)로 처리 — "한 번 외침 → N초 서행 → 자동 복귀".
+- **클래스별 임계**: `kws_stream/configs/thresholds.json` 으로 명령별 발화 임계 조정.
+
+## 실행
+
+```bash
+# standalone 검출 테스트 (마이크)
+python3 -m kws_stream.voice_detector --weights weights/kws_stream_deploy.pth --debug
+# wav 파일로 검증 (마이크 없이)
+python3 -m kws_stream.voice_detector --weights weights/kws_stream_deploy.pth --simulate test.wav
+# 명령 음성 수집
+python3 -m kws_stream.record_voice --label green --count 40 --speaker me
+```
+
+## Git 에 포함되지 않는 것 (기말 추가분)
+
+- `weights/*.onnx`, `*.onnx.data` — ONNX export (별도 백업)
+- `dataset/voice/`, `dataset/voice_bad/`, `dataset/noise/` — 음성 데이터셋 (tar.gz 백업)
+
+> streaming **학습/재학습** 스크립트(`train_stream.py` 등)는 repo 에 없고 `kws_jetson_deploy.zip`
+> 에 보관. 자세한 내용은 `kws_stream/README.md` 참고.
